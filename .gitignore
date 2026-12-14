@@ -1,0 +1,36 @@
+# Dependencies and build outputs
+node_modules/
+/bun.lock
+dist/
+*.tsbuildinfo
+
+# Generated Tern type definitions (regenerate with: tern plugin types plugin)
+plugin/tern.d.luau
+
+# macOS and editor metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.vscode/
+.idea/
+
+# Credentials and local environment files
+.env
+.env.*
+*.pem
+*.key
+
+# Local databases, logs, screenshots, and runtime outputs
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.log
+data/
+exports/
+out/
+screenshots/
+__pycache__/
+*.pyc

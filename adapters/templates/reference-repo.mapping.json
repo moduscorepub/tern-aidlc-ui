@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "engineDisplayName": "Reference AI-DLC",
+  "writeMode": "interactive_write",
+  "discovery": {
+    "questionsFile": "aidlc-docs/inception/requirements-questions.md",
+    "stateFile": "aidlc-docs/aidlc-state.json"
+  },
+  "parsers": {
+    "questionPattern": {
+      "questionHeading": "^##+%s+Q(%d+)[:.]%s*(.+)$",
+      "optionBullet": "^%-%s*%[([ xX])%]%s*(.+)$",
+      "answerMarker": "^%[Answer%]:%s*(.*)$"
+    },
+    "regimeMap": {
+      "inception": ["detect", "ideation", "requirements", "stories", "design", "planning"],
+      "construction": ["units", "functional", "codegen", "build", "test"],
+      "operations": ["release", "ops", "audit"]
+    },
+    "unknownStageFallback": {
+      "regime": "inception",
+      "renderAs": "artifact_slot"
+    }
+  },
+  "topology": {
+    "autoScanRepo": true,
+    "overlayFile": ".aidlc/topology.overlay.json",
+    "defaultFences": [
+      { "glob": "src/protected_readonly.ts", "policy": "read_only_fence" }
+    ],
+    "ignoredGeneratedPaths": ["bun.lock", "package-lock.json", "**/*.tsbuildinfo", ".aidlc/**", "aidlc-docs/**"]
+  }
+}

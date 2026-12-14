@@ -1,0 +1,25 @@
+schema = 1
+id = "tern-aidlc-ui"
+name = "AI-DLC Control Room"
+version = "1.0.0"
+description = "Engine-agnostic, clickable AI-DLC topology atlas, decision workbench, mechanical drift guard, and synced spatial whiteboard."
+icon = "sparkle"
+host = "host.luau"
+window = "window.luau"
+styles = ["styles.css"]
+
+[[blocks]]
+id = "atlas"
+title = "AI-DLC · Topology Atlas"
+icon = "sparkle"
+palette = true
+
+[[blocks]]
+id = "workbench"
+title = "AI-DLC · Decision Workbench"
+icon = "sparkle"
+palette = true
+
+[[lenses]]
+id = "aidlc-cli"
+match = ["aidlc*"]

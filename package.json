@@ -1,0 +1,20 @@
+{
+  "name": "tern-aidlc-ui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Engine-agnostic, clickable AI-DLC topology atlas, decision workbench, and mechanical drift guard for Tern",
+  "scripts": {
+    "typecheck": "bunx tsc --noEmit",
+    "audit:clean": "bun run tck/audit_clean.ts",
+    "kill-tests": "bun run tck/kill_tests.ts",
+    "tck": "bun run tck/verify.ts",
+    "adapter:sample": "bun run adapters/sample-service-adapter.ts",
+    "probe": "bun run adapters/probe.ts",
+    "verify:e2e": "python3 scripts/verify_tern_e2e.py"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}
