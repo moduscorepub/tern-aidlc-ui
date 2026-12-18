@@ -1,0 +1,6 @@
+[
+  {
+    "at": "2026-12-17T14:22:00Z",
+    "command": "orchestrate report --stage requirements-analysis --result awaiting-approval"
+  }
+]

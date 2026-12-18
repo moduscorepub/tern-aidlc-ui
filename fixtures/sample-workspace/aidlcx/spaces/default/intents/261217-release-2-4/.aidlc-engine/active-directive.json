@@ -1,0 +1,7 @@
+{
+  "kind": "run-stage",
+  "settled": false,
+  "stage": "deploy-rehearse",
+  "scope": "deploy",
+  "message": "Running staging release rehearsal checks before Change and Approvals."
+}

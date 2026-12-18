@@ -1,0 +1,6 @@
+{
+  "sensor": "delivery-readiness",
+  "status": "passed",
+  "blocking": true,
+  "summary": "DOR-001..DOR-008 passed; verification command pinned"
+}

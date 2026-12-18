@@ -1,0 +1,26 @@
+{
+  "kind": "ask",
+  "askType": "plan-approval",
+  "settled": false,
+  "stage": "code-generation",
+  "scope": "fix",
+  "title": "Approve the fix code plan before editing",
+  "prompt": "Repair Brief pinned failing regression TS-1. Approve the code plan to proceed.",
+  "options": [
+    {
+      "id": "approve",
+      "label": "Approve Plan",
+      "reply": "Approve Plan"
+    },
+    {
+      "id": "changes",
+      "label": "Request Changes",
+      "reply": "Request Changes"
+    },
+    {
+      "id": "manual",
+      "label": "I'll edit the files",
+      "reply": "I'll edit the files"
+    }
+  ]
+}

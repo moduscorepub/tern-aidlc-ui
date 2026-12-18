@@ -1,0 +1,71 @@
+{
+  "scope": "build",
+  "stages": [
+    {
+      "slug": "workspace-scaffold",
+      "phase": "initialization",
+      "mode": "EXECUTE",
+      "state": "completed"
+    },
+    {
+      "slug": "workspace-detection",
+      "phase": "initialization",
+      "mode": "EXECUTE",
+      "state": "completed"
+    },
+    {
+      "slug": "state-init",
+      "phase": "initialization",
+      "mode": "EXECUTE",
+      "state": "completed"
+    },
+    {
+      "slug": "discovery-interview",
+      "phase": "ideation",
+      "mode": "EXECUTE",
+      "state": "completed"
+    },
+    {
+      "slug": "reverse-engineering",
+      "phase": "inception",
+      "mode": "EXECUTE",
+      "state": "completed"
+    },
+    {
+      "slug": "requirements-analysis",
+      "phase": "inception",
+      "mode": "EXECUTE",
+      "state": "awaiting_approval"
+    },
+    {
+      "slug": "code-generation",
+      "phase": "construction",
+      "mode": "EXECUTE",
+      "state": "pending"
+    },
+    {
+      "slug": "build-and-test",
+      "phase": "construction",
+      "mode": "EXECUTE",
+      "state": "pending"
+    }
+  ],
+  "edges": [
+    {
+      "from": "discovery-interview",
+      "to": "reverse-engineering"
+    },
+    {
+      "from": "reverse-engineering",
+      "to": "requirements-analysis"
+    },
+    {
+      "from": "requirements-analysis",
+      "to": "code-generation"
+    },
+    {
+      "from": "code-generation",
+      "to": "build-and-test"
+    }
+  ]
+}

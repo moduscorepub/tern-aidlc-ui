@@ -1,0 +1,25 @@
+{
+  "intents": [
+    {
+      "id": "261217-checkout-retry",
+      "title": "Add idempotent checkout retry backoff",
+      "scope": "build",
+      "status": "Running",
+      "updatedAt": "2026-12-17T14:22:00Z"
+    },
+    {
+      "id": "261217-fix-timeout",
+      "title": "Fix gateway timeout swallowing retry header",
+      "scope": "fix",
+      "status": "Running",
+      "updatedAt": "2026-12-17T12:10:00Z"
+    },
+    {
+      "id": "261217-release-2-4",
+      "title": "Release v2.4.0 to production",
+      "scope": "deploy",
+      "status": "Running",
+      "updatedAt": "2026-12-17T11:05:00Z"
+    }
+  ]
+}

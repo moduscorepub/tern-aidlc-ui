@@ -1,0 +1,14 @@
+{
+  "cases": [
+    {
+      "id": "TC-001",
+      "ac": "AC-001",
+      "title": "Recovers on second attempt after HTTP 504"
+    },
+    {
+      "id": "TC-002",
+      "ac": "AC-002",
+      "title": "Replays cached receipt on duplicate Idempotency-Key"
+    }
+  ]
+}

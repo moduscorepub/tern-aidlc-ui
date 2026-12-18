@@ -1,0 +1,6 @@
+{
+  "sensor": "required-sections",
+  "status": "passed",
+  "blocking": false,
+  "summary": "All required sections present in requirements.md and bolt-plan.md"
+}

@@ -1,0 +1,6 @@
+{
+  "sensor": "upstream-coverage",
+  "status": "passed",
+  "blocking": false,
+  "summary": "100% discovery findings mapped to FR/NFR/AC"
+}

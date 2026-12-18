@@ -1,68 +1,48 @@
 --!nonstrict
--- 100% Engine-Agnostic Tern 0.9.33 UI Shell for AI-DLC Control Room.
--- Charter v1.0 Invariant I1: ZERO fork-specific paths, ZERO engine conditionals,
--- ZERO hard-coded stage names. All data arrives via Canonical Protocol v1.
+-- Lean, zero-invention Tern 0.9.33 UI for AI-DLC 1.0.55.
+-- Renders ONLY real on-disk state from `<workspace>/<rootDir>/` (default `aidlcx/`):
+--   6 scopes, 5 phases, 32 stages (`[ ]`/`[-]`/`[?]`/`[R]`/`[x]`/`[S]`, `EXECUTE`/`SKIP`),
+--   active directive (`present-gate`, 9 `ask` types, `parked`, etc.), lossless `[Answer]:` questions,
+--   sensors, real stage artifacts, unit dependencies, CodeKB maps, and audit/hooks health.
+-- Never bypasses the agent pane's HUMAN_TURN loop: every state-advancing click dispatches
+-- the exact canonical reply or slash command to the bound pane via `window.luau`.
 
 local u = tern.ui
-local Driver = require("./lib/driver")
+local Reader = require("./lib/aidlc_reader")
 
 local scheme = "tern-aidlc-ui://"
 
-local ZOOMS = {
-	{ id = "Z0_CAPABILITY", short = "Z0 Cap", label = "Capability & Intent" },
-	{ id = "Z1_SYSTEM", short = "Z1 System", label = "System Delta" },
-	{ id = "Z2_LIFECYCLE", short = "Z2 Gates", label = "Lifecycle & Units" },
-	{ id = "Z3_EXECUTION", short = "Z3 Live", label = "Live Execution" },
+local STATE_META = {
+	pending = { marker = "[ ]", label = "Pending", tone = "quiet" },
+	active = { marker = "[-]", label = "Active", tone = "blue" },
+	awaiting_approval = { marker = "[?]", label = "Awaiting approval", tone = "red" },
+	revising = { marker = "[R]", label = "Revising", tone = "amber" },
+	completed = { marker = "[x]", label = "Completed", tone = "green" },
+	skipped = { marker = "[S]", label = "Skipped", tone = "quiet" },
 }
 
-local ADDENDUMS = {
-	{ id = "unified", label = "Unified" },
-	{ id = "lifecycle", label = "Lifecycle" },
-	{ id = "blast_radius", label = "Blast Radius" },
-	{ id = "lineage", label = "Lineage" },
-	{ id = "live_workspace", label = "Live Ops" },
+local PHASE_TONE = {
+	Verified = "green",
+	Active = "blue",
+	Pending = "quiet",
+	Skipped = "quiet",
 }
 
-local ROLES = {
-	{ id = "business", label = "Business" },
-	{ id = "architecture", label = "Arch" },
-	{ id = "engineering", label = "Eng" },
-}
-
-local STATE_STYLE = {
-	live_adopted = { "Live", "green", "live", false },
-	negative_space = { "Gap", "blue", "dashed", true },
-	locked_contract = { "Locked", "indigo", "locked", false },
-	executing = { "Active", "blue", "locked", false },
-	drift_blocked = { "Drift Pause", "red", "drift", false },
-	management_blocker = { "Blocked", "amber", "blocked", false },
-	unchanged = { "Baseline", "quiet", "", false },
-	skipped = { "Skipped", "quiet", "", false },
-}
-
-local activeDriver = nil
-local snap = nil
-local problem: string? = nil
-local pendingCmd: string? = nil
 local mounted = {}
+local pollTimer = nil
+local lastSig = ""
+local cachedSnap = nil
+local cachedCwd: string? = nil
 
--- Shared synchronized UI selection across Atlas + Workbench panes
 local shared = {
-	role = "business",
-	zoom = "Z0_CAPABILITY",
-	addendum = "unified",
-	selectedNodeId = nil :: string?,
-	rippleOn = false,
-	fenceMode = false,
-	scrubRev = "live",
-	confirmGateId = nil :: string?,
-	confirmActionId = nil :: string?,
-	activeScenarioBySec = {} :: { [string]: string },
+	intentOverride = nil :: string?,
+	selectedStage = nil :: string?,
+	selectedArtifact = nil :: string?,
+	selectedQuestionFile = nil :: string?,
+	tab = "run", -- "run" | "map"
+	showSkipped = false,
+	showAudit = false,
 }
-
-local function toneOf(stateName)
-	return STATE_STYLE[stateName] or { tostring(stateName or "Mapped"), "quiet", "", false }
-end
 
 local function push(list, item)
 	if item ~= nil then table.insert(list, item) end
@@ -89,152 +69,127 @@ local function btn(label, act, class, children, disabled, key)
 	}, children)
 end
 
-local function tag(label, tone, dashed)
-	return text("tag " .. tone .. (dashed and " dashed" or ""), label)
+local function tag(label, tone)
+	return text("tag " .. (tone or "quiet"), label)
 end
 
-local function findNode(id: string?)
-	if not snap or not id then return nil end
-	for _, n in ipairs(snap.topology.nodes) do
-		if n.id == id then return n end
+local function findStage(snap, slug: string?)
+	if not snap or not slug then return nil end
+	for _, st in ipairs(snap.stages) do
+		if st.slug == slug then return st end
 	end
 	return nil
 end
 
-local function nodesInStratum(stratum: string)
-	local out = {}
-	if not snap then return out end
-	for _, n in ipairs(snap.topology.nodes) do
-		if n.stratum == stratum then
-			table.insert(out, n)
+local function defaultStage(snap)
+	if not snap or #snap.stages == 0 then return nil end
+	if snap.activeDirective and snap.activeDirective.stage then
+		local ds = findStage(snap, snap.activeDirective.stage)
+		if ds then return ds end
+	end
+	if snap.currentStatus and snap.currentStatus.currentStage ~= "" then
+		local cs = findStage(snap, snap.currentStatus.currentStage)
+		if cs then return cs end
+	end
+	for _, st in ipairs(snap.stages) do
+		if st.state == "awaiting_approval" or st.state == "revising" or st.state == "active" then
+			return st
 		end
 	end
-	table.sort(out, function(a, b)
-		if (a.lane or 0) ~= (b.lane or 0) then return (a.lane or 0) < (b.lane or 0) end
-		return (a.order or 0) < (b.order or 0)
-	end)
-	return out
+	for _, st in ipairs(snap.stages) do
+		if st.plan == "EXECUTE" then return st end
+	end
+	return snap.stages[1]
 end
 
-local function roleText(node, field)
-	if not node or type(node.roleCopy) ~= "table" then return "" end
-	local entry = node.roleCopy[shared.role] or node.roleCopy.business or node.roleCopy.architecture or node.roleCopy.engineering
-	return entry and entry[field] or ""
-end
-
-local function computeRippleSets(rootId: string?)
-	local up, down = {}, {}
-	if not snap or not rootId then return up, down end
-	local edges = snap.topology.edges or {}
-	local qDown = { rootId }
-	local seenDown = { [rootId] = true }
-	while #qDown > 0 do
-		local cur = table.remove(qDown, 1)
-		for _, e in ipairs(edges) do
-			if e.fromId == cur and not seenDown[e.toId] then
-				seenDown[e.toId] = true
-				down[e.toId] = true
-				table.insert(qDown, e.toId)
-			end
-		end
-	end
-	local qUp = { rootId }
-	local seenUp = { [rootId] = true }
-	while #qUp > 0 do
-		local cur = table.remove(qUp, 1)
-		for _, e in ipairs(edges) do
-			if e.toId == cur and not seenUp[e.fromId] then
-				seenUp[e.fromId] = true
-				up[e.fromId] = true
-				table.insert(qUp, e.fromId)
-			end
-		end
-	end
-	return up, down
-end
-
-local function publishKv()
-	local sel = findNode(shared.selectedNodeId)
-	local driftCount = (snap and snap.activeDrifts) and #snap.activeDrifts or 0
-	local unitEnvelopes = {}
-	if snap and snap.topology and snap.topology.nodes then
-		for _, n in ipairs(snap.topology.nodes) do
-			if n.envelope then
-				unitEnvelopes[n.id] = {
-					id = n.id,
-					code = n.code,
-					envelope = n.envelope,
-					worktreePath = n.bindings and n.bindings.worktreePath or nil,
-				}
-			end
-		end
-	end
-	local summary = {
-		ok = snap ~= nil,
-		engineDisplayName = snap and snap.capabilities.engineDisplayName or "AI-DLC",
-		writeMode = snap and snap.capabilities.writeMode or "read_only_observer",
-		activeSpaceId = snap and snap.activeSpaceId or nil,
-		activeIntentId = snap and snap.activeIntentId or nil,
-		regime = snap and snap.regime or "inception",
-		role = shared.role,
-		zoom = shared.zoom,
-		addendum = shared.addendum,
-		selectedNodeId = shared.selectedNodeId,
-		rippleOn = shared.rippleOn,
-		driftCount = driftCount,
-		locked = snap and snap.lockStatus and snap.lockStatus.locked == true or false,
-		intentHash = snap and snap.lockStatus and snap.lockStatus.intentHash or nil,
-		topologyHash = snap and snap.lockStatus and snap.lockStatus.topologyHash or nil,
-		revision = snap and snap.revision or 0,
-		selectedTitle = sel and roleText(sel, "title") or nil,
-		unitEnvelopes = unitEnvelopes,
-	}
-	tern.kv.set("aidlc_state", summary)
-	if snap then
-		tern.kv.set("aidlc_graph", {
-			revision = snap.revision,
-			stateHash = snap.stateHash,
-			engineDisplayName = snap.capabilities.engineDisplayName,
-			activeSpaceId = snap.activeSpaceId,
-			regime = snap.regime,
-			role = shared.role,
-			zoom = shared.zoom,
-			selectedNodeId = shared.selectedNodeId,
-			rippleOn = shared.rippleOn,
-			serverTimeIso = snap.serverTimeIso,
-			topology = snap.topology,
-			activeDrifts = snap.activeDrifts,
-		})
-	end
-end
-
-local function syncBlockStatuses()
+local function publishSummary(snap)
 	if not snap then return end
-	local driftCount = #snap.activeDrifts
-	for _, entry in pairs(mounted) do
-		if not entry.state.isWorkbench then
-			pcall(function()
-				if driftCount > 0 then
-					local first = snap.activeDrifts[1]
-					entry.cx:status("blocked", {
-						kind = first.kind == "intent_escalation" and "question" or "permission",
-						msg = first.roleMessage and first.roleMessage[shared.role] or "Mechanical drift pause",
-					})
-				elseif snap.regime == "construction" then
-					entry.cx:status("working", { msg = "Autonomous Construction active" })
-				elseif snap.regime == "operations" then
-					entry.cx:status("done", { msg = "Audit Passport sealed" })
-				else
-					entry.cx:status(nil)
-				end
-			end)
+	local d = snap.activeDirective
+	local activeStage = findStage(snap, shared.selectedStage) or defaultStage(snap)
+	local scopeMeta = Reader.SCOPE_BY_ID[snap.scope]
+	local execCount, doneCount = 0, 0
+	for _, st in ipairs(snap.stages) do
+		if st.plan == "EXECUTE" then
+			execCount += 1
+			if st.state == "completed" then doneCount += 1 end
 		end
+	end
+	tern.kv.set("aidlc_summary", {
+		ok = snap.foundRoot,
+		workspace = snap.config.workspace,
+		rootDir = snap.config.rootDir,
+		commandPrefix = snap.config.commandPrefix,
+		cliBin = snap.config.cliBin,
+		activeSpace = snap.activeSpace,
+		activeIntentId = snap.activeIntentId,
+		scope = snap.scope,
+		scopeTone = scopeMeta and scopeMeta.tone or "quiet",
+		workflowStatus = snap.currentStatus.status,
+		lifecyclePhase = snap.currentStatus.lifecyclePhase,
+		currentStage = snap.currentStatus.currentStage,
+		nextStage = snap.currentStatus.nextStage,
+		selectedStage = activeStage and activeStage.slug or nil,
+		turnOwner = snap.turnOwner,
+		directiveKind = d and not d.settled and d.kind or nil,
+		directiveAskType = d and not d.settled and d.askType or nil,
+		directiveStage = d and not d.settled and d.stage or nil,
+		execCount = execCount,
+		doneCount = doneCount,
+		intents = snap.intents,
+		stages = snap.stages,
+		phases = snap.phases,
+		units = snap.units,
+		runtimeGraph = snap.runtimeGraph,
+	})
+end
+
+local function syncBlockStatuses(snap)
+	if not snap then return end
+	local d = snap.activeDirective
+	for _, entry in pairs(mounted) do
+		pcall(function()
+			if d and not d.settled and (d.kind == "present-gate" or d.kind == "ask" or d.kind == "parked") then
+				entry.cx:status("blocked", {
+					kind = d.kind == "present-gate" and "permission" or "question",
+					msg = d.kind == "present-gate" and ("Gate open: " .. tostring(d.stage or snap.currentStatus.currentStage))
+						or (d.askType and ("Ask: " .. d.askType) or d.kind),
+				})
+			elseif snap.currentStatus.status == "Completed" then
+				entry.cx:status("done", { msg = "Run completed" })
+			elseif snap.turnOwner == "agent" then
+				entry.cx:status("working", { msg = "Agent running: " .. tostring(snap.currentStatus.currentStage) })
+			else
+				entry.cx:status(nil)
+			end
+		end)
 	end
 end
 
-local function renderAll()
-	publishKv()
-	syncBlockStatuses()
+local function reload(force: boolean?)
+	local cwd = cachedCwd
+	if not cwd then
+		for _, entry in pairs(mounted) do
+			if entry.cx and entry.cx.cwd and entry.cx.cwd ~= "" then
+				cwd = entry.cx.cwd
+				cachedCwd = cwd
+				break
+			end
+		end
+	end
+	local sig = Reader.signature(cwd, shared.intentOverride)
+	if not force and sig == lastSig and cachedSnap ~= nil then
+		return
+	end
+	lastSig = sig
+	cachedSnap = Reader.load(cwd, shared.intentOverride)
+	if not findStage(cachedSnap, shared.selectedStage) then
+		local def = defaultStage(cachedSnap)
+		shared.selectedStage = def and def.slug or nil
+		shared.selectedArtifact = nil
+		shared.selectedQuestionFile = nil
+	end
+	publishSummary(cachedSnap)
+	syncBlockStatuses(cachedSnap)
 	pcall(tern.chrome.refresh)
 	for pane, entry in pairs(mounted) do
 		if not pcall(function() entry.cx:render() end) then
@@ -243,1124 +198,914 @@ local function renderAll()
 	end
 end
 
-local function ensureSelection()
-	if not snap then return end
-	local current = findNode(shared.selectedNodeId)
-	if current then return end
-	local inZoom = nodesInStratum(shared.zoom)
-	if #inZoom > 0 then
-		shared.selectedNodeId = inZoom[1].id
-	elseif #snap.topology.nodes > 0 then
-		shared.selectedNodeId = snap.topology.nodes[1].id
-		shared.zoom = snap.topology.nodes[1].stratum
+local function startPoller()
+	if pollTimer then return end
+	local function tick()
+		if next(mounted) == nil then
+			pollTimer = nil
+			return
+		end
+		reload(false)
+		pollTimer = tern.timer(1200, tick)
 	end
+	pollTimer = tern.timer(1200, tick)
 end
 
-local function ensureDriver(cwd: string?)
-	if activeDriver then return end
-	activeDriver = Driver.resolve(cwd)
-	activeDriver:start(function(nextSnap)
-		snap, problem = nextSnap, nil
-		ensureSelection()
-		renderAll()
-	end, function(errMsg)
-		problem = errMsg
-		renderAll()
-	end)
+local function sendToPane(cx, payload: string, label: string?)
+	tern.kv.set("aidlc_pending_send", {
+		text = payload,
+		label = label or payload,
+		workspace = cachedSnap and cachedSnap.config.workspace or cachedCwd,
+		ts = tern.now(),
+	})
+	cx:open(scheme .. "send")
 end
 
-local function dispatchCommand(cx, cmd, done)
-	if not activeDriver then return end
-	pendingCmd = cmd.cmd
-	renderAll()
-	activeDriver:send(cmd, function(ok, res, err)
-		pendingCmd = nil
-		if not ok then
-			cx:toast("error", "Command rejected", tostring(err or "Unknown adapter error"))
-		elseif done then
-			done(res)
-		end
-		renderAll()
-	end)
+local function openFileInDocs(cx, absPath: string)
+	tern.kv.set("aidlc_pending_open", { path = absPath, ts = tern.now() })
+	cx:open(scheme .. "open-file")
 end
 
--- Host Widget Bar Indicator (`tern-aidlc/pulse`)
-tern.chrome.widget("pulse", {
-	name = "AI-DLC Pulse",
-	description = "Active intent regime, unit lock state, and mechanical drift alerts",
-	icon = "sparkle",
-	styles = { "text", "bar", "ring" },
-	render = function()
-		local openCmd = "plugin.tern-aidlc-ui.open-atlas"
-		if not snap then
-			return { text = problem and "AI-DLC offline" or "AI-DLC connecting", tone = "muted", command = openCmd }
-		end
-		local drifts = #snap.activeDrifts
-		local locked = snap.lockStatus and snap.lockStatus.locked
-		local label = `{snap.capabilities.engineDisplayName} · `
-			.. (drifts > 0 and `{drifts} drift` or (locked and snap.regime or "Inception"))
-		return {
-			command = openCmd,
-			text = label,
-			tone = drifts > 0 and "error" or (snap.regime == "construction" and "accent" or "muted"),
-			value = snap.regime == "operations" and 1 or (snap.regime == "construction" and 0.65 or 0.3),
-			card = {
-				{ id = "engine", label = "Engine", text = snap.capabilities.engineDisplayName .. " (" .. snap.capabilities.writeMode .. ")" },
-				{ id = "regime", label = "Regime", text = string.upper(string.sub(snap.regime, 1, 1)) .. string.sub(snap.regime, 2) },
-				{
-					id = "drift",
-					label = "Drift Guard",
-					text = drifts > 0 and `{drifts} paused — click to resolve` or "Clean inside envelope",
-					tone = drifts > 0 and "error" or "ok",
-					actions = {
-						{ id = "open_atlas", label = "Atlas" },
-						{ id = "sync_wb", label = "Whiteboard" },
-					},
-				},
-			},
-		}
-	end,
-})
-
-tern.on("widget_action", function(ev, cx)
-	if ev.widget ~= "pulse" then return end
-	if ev.act == "open_atlas" then
-		cx:open(scheme .. "open/atlas")
-	elseif ev.act == "sync_wb" then
-		cx:open(scheme .. "whiteboard/sync")
+local function sensorSummary(sensors)
+	local total, passed, failed = #sensors, 0, 0
+	for _, s in ipairs(sensors) do
+		if s.status == "passed" then passed += 1
+		elseif s.status == "failed" then failed += 1 end
 	end
-end)
+	return total, passed, failed
+end
 
--- Bidirectional CLI <-> UI Command Lens (`tern.lens.define`)
-tern.lens.define("aidlc-cli", {
-	open = function(run, cx)
-		return {
-			cmd = run.line,
-			passed = 0,
-			failed = 0,
-			skipped = 0,
-			lines = {},
-			status = nil :: number?,
-			cx = cx,
-		}
-	end,
-	line = function(st, l)
-		table.insert(st.lines, l.text)
-		if #st.lines > 40 then table.remove(st.lines, 1) end
-		local p = string.match(l.text, "(%d+)%s+pass")
-		local f = string.match(l.text, "(%d+)%s+fail")
-		local sk = string.match(l.text, "(%d+)%s+skip")
-		if p then st.passed = tonumber(p) or st.passed end
-		if f then st.failed = tonumber(f) or st.failed end
-		if sk then st.skipped = tonumber(sk) or st.skipped end
-		if string.find(l.text, "[PASS]", 1, true) then st.passed += 1 end
-		if string.find(l.text, "[FAIL]", 1, true) then st.failed += 1 end
-	end,
-	finish = function(st, status)
-		st.status = status
-		if activeDriver and snap then
-			local targetUnit = nil
-			for _, n in ipairs(snap.topology.nodes) do
-				if n.stratum == "Z2_LIFECYCLE" and n.engineKind == "unit" then
-					targetUnit = n.id
-					break
-				end
-			end
-			if targetUnit then
-				activeDriver:send({
-					cmd = "ingest_telemetry",
-					source = "lens",
-					payload = {
-						unitId = targetUnit,
-						summary = {
-							passed = st.passed,
-							failed = st.failed,
-							skipped = st.skipped,
-							took = "CLI Lens",
-						},
-					},
-				})
-			end
-		end
-	end,
-	view = function(st)
-		if st.passed == 0 and st.failed == 0 and st.status == nil then
-			return nil
-		end
-		return u.card("AI-DLC CLI Sync", {
-			u.test_summary(st.passed, st.failed, st.skipped, st.status == 0 and "synced" or "exit " .. tostring(st.status)),
-			u.button("Open Topology Atlas", { variant = "default", actions = { click = "open_atlas" } }),
-		}, { icon = "sparkle" })
-	end,
-	event = function(_, ev, cx)
-		if ev.ev == "action" and ev.act == "open_atlas" then
-			cx:open(scheme .. "open/atlas")
-		end
-	end,
-})
+local function renderHeader(snap)
+	local scopeMeta = Reader.SCOPE_BY_ID[snap.scope]
+	local bound = tern.kv.get("aidlc_bound_pane")
+	local boundLabel = (type(bound) == "table" and bound.pane) and ("Pane #" .. tostring(bound.pane)) or "Bind pane"
 
-tern.on("pane_exited", function(ev)
-	mounted[ev.pane] = nil
-	renderAll()
-end)
-
-tern.on("unload", function()
-	if activeDriver then
-		activeDriver:stop()
-		activeDriver = nil
-	end
-end)
-
--- Shared Masthead
-local function renderHeader(isWorkbench: boolean)
-	local items = {
+	local intentText = snap.activeIntentId or "No active intent"
+	local left = {
 		box("identity", {
-			box("mark", { box("blade", {}), box("blade", {}), box("blade", {}) }),
-			text("wordmark", isWorkbench and "Workbench" or "AI-DLC"),
+			box("mark", { box("bar", {}), box("bar", {}), box("bar", {}) }),
+			text("wordmark", "AI-DLC"),
 		}),
+		tag(snap.activeSpace, "quiet"),
+		btn(intentText .. (#snap.intents > 1 and " ▾" or ""), "pick_intent", "choice"),
 	}
-	if snap then
-		table.insert(items, text("engine-pill", snap.capabilities.engineDisplayName))
-		if snap.capabilities.writeMode == "read_only_observer" then
-			table.insert(items, tag("Read-Only Observer", "amber"))
-		end
-		if not isWorkbench and #snap.spaces > 1 then
-			local spBtns = {}
-			for _, sp in ipairs(snap.spaces) do
-				table.insert(spBtns, btn(sp.label, "space=" .. sp.id, "seg-btn" .. (sp.id == snap.activeSpaceId and " chosen" or "")))
-			end
-			table.insert(items, box("seg-bar space-bar", spBtns))
-		end
-		local roleBtns = {}
-		for _, r in ipairs(ROLES) do
-			table.insert(roleBtns, btn(r.label, "role=" .. r.id, "seg-btn" .. (shared.role == r.id and " chosen" or "")))
-		end
-		table.insert(items, box("seg-bar role-bar", roleBtns))
+	if snap.scope ~= "" then
+		push(left, tag(snap.scope, scopeMeta and scopeMeta.tone or "blue"))
 	end
-	local hasDrift = snap and #snap.activeDrifts > 0
-	local pulseTone = not snap and "quiet" or (hasDrift and "red" or (snap.lockStatus.locked and "green" or "blue"))
-	table.insert(items, box("clock", {
-		box("pulse " .. pulseTone, {}),
-		text("stamp", snap and (string.sub(snap.serverTimeIso or "", 12, 19) .. " UTC") or (problem and "Offline" or "Connecting")),
-	}))
-	return box("mast", items)
-end
-
-local function renderDriftBanners()
-	if not snap or #snap.activeDrifts == 0 then return nil end
-	local first = snap.activeDrifts[1]
-	local msg = (first.roleMessage and first.roleMessage[shared.role]) or "Mechanical drift interrupt"
-	local rowBtns = { btn("Inspect Breach", "focus_drift=" .. first.id, "danger") }
-	if first.resolutions and first.resolutions[1] then
-		push(rowBtns, btn(first.resolutions[1].label, `resolve={first.id}:{first.resolutions[1].id}`, "soft", nil, snap.capabilities.writeMode == "read_only_observer" and "Disabled in Read-Only Observer Mode" or (pendingCmd ~= nil)))
-	end
-	return box("banner crimson", {
-		box("tight-stack grow", {
-			text("eyebrow", "MECHANICAL DRIFT INTERRUPT · UNIT PAUSED"),
-			text("card-title", msg),
-		}),
-		box("row wrap", rowBtns),
-	})
-end
-
-local function renderScrubberBanner()
-	if shared.scrubRev == "live" then return nil end
-	return box("banner indigo", {
-		text("card-title", `Time-Scrubber Preview · Viewing historical revision {shared.scrubRev}`),
-		btn("Return to Live", "scrub=live", "cta"),
-	})
-end
-
--- Upstream/Downstream edge hint for a node
-local function edgeHintFor(nodeId: string)
-	if not snap then return "" end
-	local ins = {}
-	for _, e in ipairs(snap.topology.edges or {}) do
-		if e.toId == nodeId then
-			local src = findNode(e.fromId)
-			table.insert(ins, (src and src.code) or e.fromId)
-		end
-	end
-	if #ins == 0 then return "Source" end
-	return "From " .. table.concat(ins, " + ")
-end
-
-local function hasZoomChild(stratum: string): string?
-	if stratum == "Z0_CAPABILITY" then return "Z1_SYSTEM" end
-	if stratum == "Z1_SYSTEM" then return "Z2_LIFECYCLE" end
-	if stratum == "Z2_LIFECYCLE" then return "Z3_EXECUTION" end
-	return nil
-end
-
--- Render Clickable 4-Lane Delta Topology inside `aidlc.atlas`
-local function renderTopologyGrid()
-	local zoomNodes = nodesInStratum(shared.zoom)
-	local laneTitles = (snap.topology.lanes and snap.topology.lanes[shared.zoom]) or { "Lane 0", "Lane 1", "Lane 2", "Lane 3" }
-	local upSet, downSet = {}, {}
-	if shared.rippleOn then
-		upSet, downSet = computeRippleSets(shared.selectedNodeId)
+	if snap.runPath then
+		local wfTone = snap.currentStatus.status == "Completed" and "green"
+			or (snap.currentStatus.status == "parked" and "amber" or "blue")
+		push(left, tag(snap.currentStatus.status, wfTone))
 	end
 
-	-- Group nodes into deterministic lanes 0..3
-	local byLane = { [0] = {}, [1] = {}, [2] = {}, [3] = {} }
-	for _, n in ipairs(zoomNodes) do
-		local ln = math.clamp(tonumber(n.lane) or 0, 0, 3)
-		table.insert(byLane[ln], n)
+	local turnText = "Idle"
+	local turnTone = "quiet"
+	local d = snap.activeDirective
+	if d and not d.settled then
+		if d.kind == "present-gate" then
+			turnText = "Your turn · Gate open"
+			turnTone = "red"
+		elseif d.kind == "ask" then
+			turnText = "Your turn · " .. tostring(d.askType or "ask")
+			turnTone = "blue"
+		elseif d.kind == "parked" then
+			turnText = "Parked"
+			turnTone = "amber"
+		elseif d.kind == "error" then
+			turnText = "Engine error"
+			turnTone = "red"
+		elseif d.kind == "done" then
+			turnText = "Done"
+			turnTone = "green"
+		else
+			turnText = "Agent · " .. d.kind
+			turnTone = "blue"
+		end
+	elseif snap.turnOwner == "human" then
+		turnText = "Your turn"
+		turnTone = "amber"
+	elseif snap.turnOwner == "agent" then
+		turnText = "Agent running"
+		turnTone = "blue"
 	end
 
-	local laneCols = {}
-	for ln = 0, 3 do
-		local list = byLane[ln]
-		if #list > 0 or shared.zoom == "Z1_SYSTEM" or shared.zoom == "Z2_LIFECYCLE" then
-			local cardNodes = {}
-			for _, n in ipairs(list) do
-				local st = toneOf(n.state)
-				local isSel = (n.id == shared.selectedNodeId)
-				local classes = "node-card " .. st[3]
-				if n.fencePolicy == "read_only_fence" or n.fencePolicy == "forbidden" then
-					classes ..= " fenced"
-				end
-				if isSel then
-					classes ..= " selected"
-				elseif shared.rippleOn then
-					if upSet[n.id] then classes ..= " upstream"
-					elseif downSet[n.id] then classes ..= " downstream"
-					else classes ..= " dimmed" end
-				end
-
-				local badgeLabel = n.badgeText or st[1]
-				local badgeTone = (n.fencePolicy == "read_only_fence" or n.fencePolicy == "forbidden") and "amber" or st[2]
-				local clickAct = (shared.fenceMode and shared.zoom == "Z1_SYSTEM") and ("fence=" .. n.id) or ("node=" .. n.id)
-				local nextZoom = hasZoomChild(n.stratum)
-
-				local footerKids = { text("stamp", edgeHintFor(n.id)) }
-				if shared.fenceMode and shared.zoom == "Z1_SYSTEM" then
-					table.insert(footerKids, text("stamp", "Click to cycle fence"))
-				elseif nextZoom then
-					table.insert(footerKids, text("stamp", "Zoom " .. string.sub(nextZoom, 1, 2) .. " ->"))
-				end
-
-				local props: { [string]: any } = {
-					class = classes,
-					key = "card_" .. n.id,
-					motionKey = "topo_" .. n.id,
-					actions = { click = clickAct },
-					aria = roleText(n, "title"),
-				}
-				table.insert(cardNodes, u.el("button", props, {
-					box("between", {
-						text("code-chip " .. st[2] .. (st[4] and " dashed" or ""), n.code or "·"),
-						tag(badgeLabel, badgeTone, st[4]),
-					}),
-					text("card-title", roleText(n, "title")),
-					text("sub", roleText(n, "subtitle")),
-					box("between", footerKids),
-				}))
-			end
-			if #cardNodes == 0 then
-				table.insert(cardNodes, text("sub", "No active nodes"))
-			end
-			local laneProps: { [string]: any } = {
-				class = "lane-col",
-				key = "lane_" .. tostring(ln),
-				transition = "layout",
-				transitionMs = 180,
-			}
-			if shared.zoom == "Z2_LIFECYCLE" and ln == 2 and not snap.lockStatus.locked then
-				laneProps.drag = "reorder_unit"
-			end
-			table.insert(laneCols, u.el("div", laneProps, {
-				box("lane-head", {
-					text("eyebrow", laneTitles[ln + 1] or ("Lane " .. tostring(ln))),
-					text("stamp", tostring(#list)),
-				}),
-				box("tight-stack", cardNodes),
-			}))
-		end
-	end
-
-	local colCls = #laneCols <= 3 and ("lanes-grid cols-" .. tostring(math.max(1, #laneCols))) or "lanes-grid"
-	return box(colCls, laneCols)
-end
-
--- Trailing Addendum Overlays (Same Graph, Zero Context Split)
-local function renderAddendumPanel()
-	if shared.addendum == "unified" then return nil end
-
-	if shared.addendum == "lineage" then
-		local sel = findNode(shared.selectedNodeId)
-		local rows = {}
-		if sel then
-			for _, sec in ipairs(sel.inspectorSections or {}) do
-				if sec.kind == "artifact_slot" and sec.format == "lineage_chain" and type(sec.content) == "table" then
-					for _, item in ipairs(sec.content) do
-						local tone = item.status == "linked" and "green" or item.status == "breach" and "red" or item.status == "pending" and "amber" or "quiet"
-						table.insert(rows, box("lineage-row", {
-							text("card-title", item.stage),
-							box("row", {
-								text("stamp", item.value),
-								tag(item.status == "null" and "NULL" or item.status, tone),
-							}),
-						}))
-					end
-				end
-			end
-		end
-		if #rows == 0 then
-			table.insert(rows, box("lineage-row", {
-				text("card-title", "Intent SHA-256"),
-				text("stamp", snap.lockStatus.locked and tostring(snap.lockStatus.intentHash) or "NULL"),
-			}))
-			table.insert(rows, box("lineage-row", {
-				text("card-title", "Topology SHA-256"),
-				text("stamp", snap.lockStatus.locked and tostring(snap.lockStatus.topologyHash) or "NULL"),
-			}))
-		end
-		return box("sheet", {
-			box("between", { text("section-head", "Intent-to-Evidence Cryptographic Lineage"), text("stamp", "Explicit NULL on unverified links") }),
-			box("tight-stack", rows),
-		})
-	end
-
-	if shared.addendum == "live_workspace" then
-		local rows = {}
-		for _, n in ipairs(snap.topology.nodes) do
-			if n.stratum == "Z3_EXECUTION" or n.stratum == "Z2_LIFECYCLE" then
-				if n.engineKind == "unit" or n.engineKind == "agent_execution" then
-					local st = toneOf(n.state)
-					table.insert(rows, {
-						id = n.id,
-						cells = {
-							{ text = n.code or n.id, dot = st[2] },
-							roleText(n, "title"),
-							{ badge = { text = n.badgeText or st[1], tone = st[2] } },
-							(n.bindings and n.bindings.gitBranch) or "—",
-							{ button = { text = "Inspect", act = "node=" .. n.id } },
-						},
-					})
-				end
-			end
-		end
-		return box("sheet", {
-			box("between", { text("section-head", "Live Workspace & Execution Units"), btn("Run Drift Check", "drift_check", "soft") }),
-			u.table({
-				{ id = "code", head = "Code", mono = true },
-				{ id = "title", head = "Unit", grow = 2 },
-				{ id = "state", head = "State" },
-				{ id = "branch", head = "Branch", mono = true, priority = 1 },
-				{ id = "act", head = "Action", align = "end" },
-			}, rows, { empty = "No execution units mapped yet." }),
-		})
-	end
-
-	if shared.addendum == "blast_radius" then
-		local sel = findNode(shared.selectedNodeId)
-		local upSet, downSet = computeRippleSets(shared.selectedNodeId)
-		local upCount, downCount = 0, 0
-		for _ in pairs(upSet) do upCount += 1 end
-		for _ in pairs(downSet) do downCount += 1 end
-		local fenceCount = 0
-		for _, n in ipairs(snap.topology.nodes) do
-			if n.fencePolicy == "read_only_fence" or n.fencePolicy == "forbidden" then fenceCount += 1 end
-		end
-		return box("sheet", {
-			box("between", {
-				text("section-head", "Blast-Radius & Fence Impact · " .. (sel and roleText(sel, "title") or "Select a node")),
-				btn(shared.rippleOn and "Ripple Active" or "Enable Ripple", "ripple", "soft" .. (shared.rippleOn and " active-toggle" or "")),
-			}),
-			u.stats({
-				{ label = "Upstream Dependencies", value = tostring(upCount), tone = "info" },
-				{ label = "Downstream Ripple", value = tostring(downCount), tone = downCount > 0 and "warning" or "muted" },
-				{ label = "Active Fences", value = tostring(fenceCount), tone = fenceCount > 0 and "warning" or "success" },
-				{ label = "Hidden Halo Nodes", value = tostring(snap.topology.hiddenHaloCount or 0), tone = "muted" },
-			}),
-		})
-	end
-
-	if shared.addendum == "lifecycle" then
-		local total, done, blocked = 0, 0, 0
-		for _, n in ipairs(snap.topology.nodes) do
-			if n.stratum == "Z2_LIFECYCLE" then
-				total += 1
-				if n.state == "live_adopted" or n.state == "locked_contract" then done += 1
-				elseif n.state == "drift_blocked" or n.state == "management_blocker" then blocked += 1 end
-			end
-		end
-		return box("sheet", {
-			box("between", { text("section-head", "Lifecycle Gate Readiness"), tag(snap.regime, snap.lockStatus.locked and "indigo" or "blue") }),
-			u.stats({
-				{ label = "Lifecycle Nodes", value = tostring(total) },
-				{ label = "Sealed / Complete", value = tostring(done), tone = "success" },
-				{ label = "Blocked / Drift", value = tostring(blocked), tone = blocked > 0 and "error" or "muted" },
-			}),
-		})
-	end
-	return nil
-end
-
--- Lifecycle Time-Scrubber (Append-Only Audit Revisions)
-local function renderTimeScrubber()
-	if not snap or not snap.revisions or #snap.revisions == 0 then return nil end
-	local items = { text("eyebrow", "TIME-SCRUBBER") }
-	for _, rev in ipairs(snap.revisions) do
-		local isAct = (shared.scrubRev == rev.id)
-		local cls = "rev-dot" .. (isAct and " active" or "") .. ((rev.driftCount or 0) > 0 and " drift-rev" or "")
-		table.insert(items, btn(`{rev.id} · {rev.label}`, "scrub=" .. rev.id, cls))
-	end
-	table.insert(items, btn("Live", "scrub=live", "rev-dot" .. (shared.scrubRev == "live" and " active" or "")))
-	return box("scrubber", items)
-end
-
--- Render the 6 Universal Primitives inside `aidlc.workbench`
-local function renderSection(node, sec)
-	if sec.kind == "choice_card" then
-		local promptText = (sec.rolePrompt and sec.rolePrompt[shared.role]) or sec.prompt
-		local kids = {
-			box("between", {
-				text("eyebrow", sec.stageTag or "DECISION"),
-				sec.resolved and tag("Confirmed", "green") or tag("Open", "amber"),
-			}),
-			text("card-title", sec.title),
-			text("body", promptText),
-		}
-		local selSet = {}
-		for _, sid in ipairs(sec.selectedIds or {}) do selSet[sid] = true end
-		for _, opt in ipairs(sec.options or {}) do
-			local picked = selSet[opt.id] == true
-			local optKids = { text("card-title", (picked and "✓  " or "") .. opt.label) }
-			if opt.consequence and shared.role ~= "business" then
-				table.insert(optKids, text("sub", opt.consequence))
-			end
-			table.insert(kids, btn(opt.label, `answer={node.id}|{sec.id}|{opt.id}`, "opt-btn" .. (picked and " picked" or ""), optKids, sec.disabledReason or (pendingCmd ~= nil)))
-		end
-		if sec.allowOther then
-			table.insert(kids, btn("Custom answer...", `other={node.id}|{sec.id}`, "link", nil, sec.disabledReason or (pendingCmd ~= nil)))
-		end
-		return box("prim-card", kids)
-	end
-
-	if sec.kind == "tuner_set" then
-		local ctrls = {}
-		for _, ctrl in ipairs(sec.controls or {}) do
-			if ctrl.type == "stepper" then
-				table.insert(ctrls, box("tuner", {
-					text("sub", ctrl.label),
-					btn("−", `tune={node.id}|{sec.id}|{ctrl.id}|-`, "step-btn", nil, sec.disabledReason or (pendingCmd ~= nil)),
-					text("tuner-val", `{ctrl.value}{ctrl.unit}`),
-					btn("+", `tune={node.id}|{sec.id}|{ctrl.id}|+`, "step-btn", nil, sec.disabledReason or (pendingCmd ~= nil)),
-				}))
-			elseif ctrl.type == "toggle" then
-				table.insert(ctrls, btn(`{ctrl.label}: ` .. (ctrl.checked and "On" or "Off"), `toggle={node.id}|{sec.id}|{ctrl.id}`, "soft" .. (ctrl.checked and " active-toggle" or ""), nil, sec.disabledReason or (pendingCmd ~= nil)))
-			end
-		end
-		return box("prim-card", {
-			text("section-head", sec.title),
-			box("tuners-box", ctrls),
-		})
-	end
-
-	if sec.kind == "scenario_matrix" then
-		local activeScId = shared.activeScenarioBySec[sec.id]
-		local scList = sec.scenarios or {}
-		local activeSc = scList[1]
-		for _, sc in ipairs(scList) do
-			if sc.id == activeScId then activeSc = sc break end
-		end
-		local tabs = {}
-		local verifiedCount = 0
-		for _, sc in ipairs(scList) do
-			if sc.verified then verifiedCount += 1 end
-			table.insert(tabs, btn(sc.label .. (sc.verified and " ✓" or ""), `scsel={sec.id}|{sc.id}`, "seg-btn" .. (activeSc == sc and " chosen" or "")))
-		end
-		local kids = {
-			box("between", { text("section-head", sec.title), text("stamp", `{verifiedCount}/{#scList} verified`) }),
-			box("seg-bar", tabs),
-		}
-		if activeSc then
-			local sevTone = activeSc.severity == "dislocation" and "red" or activeSc.severity == "stale" and "amber" or activeSc.severity == "watch" and "amber" or "green"
-			table.insert(kids, box("between", {
-				text("card-title", `{activeSc.primaryReadout}  /  {activeSc.secondaryReadout}`),
-				tag(activeSc.verified and "Verified" or activeSc.severity, sevTone),
-			}))
-			table.insert(kids, text("body", activeSc.callout))
-			if not activeSc.verified then
-				table.insert(kids, btn("Verify " .. activeSc.label, `scverify={node.id}|{sec.id}|{activeSc.id}`, "cta", nil, sec.disabledReason or (pendingCmd ~= nil)))
-			end
-		end
-		return box("prim-card", kids)
-	end
-
-	if sec.kind == "artifact_slot" then
-		if type(sec.visibleInRoles) == "table" and #sec.visibleInRoles > 0 then
-			local allowed = false
-			for _, r in ipairs(sec.visibleInRoles) do
-				if r == shared.role then allowed = true break end
-			end
-			if not allowed then return nil end
-		end
-		local headRight = sec.path and btn("Open in Tern Docs", "opendoc=" .. sec.path, "link") or nil
-		local bodyNode = nil
-		if sec.format == "markdown" then
-			bodyNode = u.md(tostring(sec.content or ""), { run = false })
-		elseif sec.format == "diff" then
-			bodyNode = u.diff(tostring(sec.content or ""), sec.path)
-		elseif sec.format == "code" then
-			bodyNode = u.code(tostring(sec.content or ""), sec.lang)
-		elseif sec.format == "test_summary" and type(sec.content) == "table" then
-			bodyNode = u.test_summary(sec.content.passed or 0, sec.content.failed or 0, sec.content.skipped or 0, sec.content.took)
-		elseif sec.format == "diagnostic" and type(sec.content) == "table" then
-			bodyNode = u.diagnostic(sec.content)
-		elseif sec.format == "kv_pairs" and type(sec.content) == "table" then
-			local pairNodes = {}
-			for _, kv in ipairs(sec.content) do
-				table.insert(pairNodes, box("pair", { text("sub", kv.key), text("pair-val", kv.value) }))
-			end
-			bodyNode = box("tight-stack", pairNodes)
-		elseif sec.format == "lineage_chain" and type(sec.content) == "table" then
-			local lNodes = {}
-			for _, row in ipairs(sec.content) do
-				local tone = row.status == "linked" and "green" or row.status == "breach" and "red" or row.status == "pending" and "amber" or "quiet"
-				table.insert(lNodes, box("lineage-row", {
-					text("sub", row.stage),
-					box("row", { text("stamp", row.value), tag(row.status == "null" and "NULL" or row.status, tone) }),
-				}))
-			end
-			bodyNode = box("tight-stack", lNodes)
-		end
-		local headKids = { text("section-head", sec.title) }
-		if sec.path then push(headKids, btn("Open in Tern Docs", "opendoc=" .. sec.path, "link")) end
-		return box("prim-card", {
-			box("between", headKids),
-			bodyNode or text("sub", "Empty artifact"),
-		})
-	end
-
-	if sec.kind == "gate_lock" then
-		local stateTone = sec.gateState == "locked" and "green" or sec.gateState == "ready" and "blue" or "amber"
-		local kids = {
-			box("between", { text("section-head", sec.title), tag(sec.gateState, stateTone) }),
-		}
-		for _, chk in ipairs(sec.checklist or {}) do
-			table.insert(kids, box("pair", {
-				text("sub", (chk.met and "✓ " or "○ ") .. chk.label),
-				text("pair-val", chk.detail),
-			}))
-		end
-		if shared.role ~= "business" then
-			table.insert(kids, box("pair", { text("sub", "Intent SHA-256"), text("pair-val", sec.previewIntentHash) }))
-			table.insert(kids, box("pair", { text("sub", "Topology SHA-256"), text("pair-val", sec.previewTopologyHash) }))
-		end
-		if sec.gateState == "ready" then
-			if shared.confirmGateId == sec.id then
-				table.insert(kids, text("body", sec.confirmWarning))
-				table.insert(kids, box("row wrap", {
-					btn("Confirm " .. sec.primaryLabel, `ratify={sec.id}|{sec.previewIntentHash}|{sec.previewTopologyHash}`, "cta", nil, sec.disabledReason or (pendingCmd ~= nil)),
-					btn("Cancel", "cancel_confirm", "soft"),
-				}))
-			else
-				table.insert(kids, btn(sec.primaryLabel, "arm_gate=" .. sec.id, "cta", nil, sec.disabledReason or (pendingCmd ~= nil)))
-			end
-		elseif sec.gateState == "locked" then
-			table.insert(kids, tag("Sealed & Active", "green"))
-		end
-		return box("prim-card", kids)
-	end
-
-	if sec.kind == "custom_actions" then
-		local actBtns = {}
-		for _, a in ipairs(sec.actions or {}) do
-			local cls = a.variant == "primary" and "cta" or a.variant == "danger" and "danger" or a.variant == "link" and "link" or "soft"
-			table.insert(actBtns, btn(a.label, `custom={node.id}|{a.actionId}`, cls, nil, a.disabledReason or (pendingCmd ~= nil)))
-		end
-		local caKids = {}
-		if sec.title then push(caKids, text("section-head", sec.title)) end
-		push(caKids, box("row wrap", actBtns))
-		return box("prim-card", caKids)
-	end
-
-	return nil
-end
-
--- Atlas View (Left Primary Pane)
-local function renderAtlas()
-	local zoomBtns = {}
-	for _, z in ipairs(ZOOMS) do
-		table.insert(zoomBtns, btn(z.short, "zoom=" .. z.id, "tab" .. (shared.zoom == z.id and " active" or "")))
-	end
-
-	local addendumBtns = {}
-	for _, a in ipairs(ADDENDUMS) do
-		table.insert(addendumBtns, btn(a.label, "addendum=" .. a.id, "pill-btn" .. (shared.addendum == a.id and " active" or "")))
-	end
-
-	local sel = findNode(shared.selectedNodeId)
-	local toolbarRight = {
-		btn("⚡ Ripple", "ripple", "soft" .. (shared.rippleOn and " active-toggle" or "")),
+	local right = {
+		tag(turnText, turnTone),
+		btn(boundLabel, "bind_pane", "soft"),
+		btn("Commands", "commands", "soft"),
+		btn("Config", "configure", "link"),
 	}
-	if shared.zoom == "Z1_SYSTEM" then
-		table.insert(toolbarRight, btn("🛡 Fence Mode", "fencemode", "soft" .. (shared.fenceMode and " amber-toggle" or ""), nil, snap.capabilities.writeMode == "read_only_observer" and "Disabled in Read-Only Observer Mode" or false))
-	end
-	table.insert(toolbarRight, btn("Whiteboard", "wb_sync", "soft"))
-	table.insert(toolbarRight, btn("Workbench", "open_wb", "cta"))
 
-	local nextZoom = sel and hasZoomChild(sel.stratum) or nil
-	local haloCount = snap.topology.hiddenHaloCount or 0
-	local haloBar = haloCount > 0 and box("between", {
-		text("sub", `{haloCount} untouched baseline subsystems hidden outside 1-hop blast radius`),
-		btn("Toggle Halo", "halo", "link"),
-	}) or nil
-
-	local sheetClass = "sheet" .. (#snap.activeDrifts > 0 and " drift-hero" or (snap.lockStatus.locked and " locked-hero" or ""))
-	local addRow = { box("addendum-bar", addendumBtns) }
-	if nextZoom then push(addRow, btn("Zoom In (" .. string.sub(nextZoom, 1, 2) .. ")", "zoom=" .. nextZoom, "link")) end
-	local atlasBody = {
-		box("between nav-strip", {
-			box("zoom-bar", zoomBtns),
-			box("row wrap", toolbarRight),
-		}),
-		box("between", addRow),
-		renderTopologyGrid(),
-	}
-	push(atlasBody, haloBar)
-
-	local children = {}
-	push(children, renderDriftBanners())
-	push(children, renderScrubberBanner())
-	push(children, box(sheetClass, atlasBody))
-	push(children, renderAddendumPanel())
-	push(children, renderTimeScrubber())
-
-	local footLeft = {}
-	for _, fm in ipairs(snap.footerMetrics or {}) do
-		table.insert(footLeft, text("stamp", `{fm.label}: {fm.value}`))
-	end
-	table.insert(children, box("between", {
-		box("foot-metrics", footLeft),
+	local nav = box("between nav", {
 		box("row", {
-			btn("Drift Check", "drift_check", "link"),
-			btn("Inspect WB Selection", "wb_pull", "link"),
+			btn("Run", "tab=run", "tab" .. (shared.tab == "run" and " active" or "")),
+			btn("Map & Units", "tab=map", "tab" .. (shared.tab == "map" and " active" or "")),
 		}),
-	}))
-	return children
-end
+		box("row", {
+			btn(shared.showAudit and "Hide Audit" or ("Audit (" .. tostring(#snap.auditEvents) .. ")"), "toggle_audit", "soft"),
+			btn("Whiteboard", "whiteboard", "soft"),
+			btn("Refresh", "refresh", "link"),
+		}),
+	})
 
-local function atlasOpen(): boolean
-	for _, entry in pairs(mounted) do
-		if not entry.state.isWorkbench then return true end
-	end
-	return false
-end
-
--- Workbench View (Right Split Context Inspector)
-local function renderWorkbench()
-	local node = findNode(shared.selectedNodeId)
-	local children = {}
-	if not atlasOpen() then
-		push(children, renderDriftBanners())
-		push(children, renderScrubberBanner())
-	end
-
-	if not node then
-		table.insert(children, box("sheet", {
-			text("headline", "Select a node in the Topology Atlas"),
-			text("body", "Click any capability, system pipe, lifecycle gate, or live execution unit to inspect and act."),
-			btn("Open Topology Atlas", "open_atlas", "cta"),
-		}))
-		return children
-	end
-
-	local st = toneOf(node.state)
-	local prims = {}
-	for _, sec in ipairs(node.inspectorSections or {}) do
-		local rendered = renderSection(node, sec)
-		if rendered then table.insert(prims, rendered) end
-	end
-	if #prims == 0 then
-		table.insert(prims, text("body", "No pending actions on this node in the active Role Lens."))
-	end
-
-	local deepLinks = {
-		btn("Sync Whiteboard", "wb_sync", "soft"),
-		btn("Copy Brief", "copy_brief", "soft"),
+	return {
+		box("mast", { box("row wrap", left), box("row wrap right-group", right) }),
+		nav,
 	}
-	if node.bindings and node.bindings.artifactPath then
-		table.insert(deepLinks, btn("Open Doc", "opendoc=" .. node.bindings.artifactPath, "soft"))
-	end
-	if node.bindings and node.bindings.worktreePath and shared.role ~= "business" then
-		table.insert(deepLinks, btn("Open Git", "opengit=" .. node.bindings.worktreePath, "soft"))
-		table.insert(deepLinks, btn("Launch Agent", "launch_agent=" .. node.id, "cta", nil, snap.capabilities.writeMode == "read_only_observer" and "Disabled in Read-Only Observer Mode" or false))
+end
+
+local function renderDirectiveBanner(snap)
+	local d = snap.activeDirective
+	if not d or d.settled then return nil end
+	local prefix = snap.config.commandPrefix
+
+	if d.kind == "present-gate" then
+		local scopeMeta = Reader.SCOPE_BY_ID[snap.scope]
+		local stageObj = findStage(snap, d.stage or snap.currentStatus.currentStage)
+		local gateChoices = (d.options and #d.options > 0) and d.options
+			or (scopeMeta and scopeMeta.gateChoices)
+			or {
+				{ label = "Approve", reply = "approve", primary = true },
+				{ label = "Request Changes", reply = "Request Changes", primary = false },
+			}
+
+		local children = {
+			box("between", {
+				text("eyebrow red-text", "HUMAN STOP · PRESENT-GATE"),
+				tag(tostring(d.stage or snap.currentStatus.currentStage or "gate"), "red"),
+			}),
+			text("title", d.title or ("Approval gate open · " .. tostring(stageObj and stageObj.title or d.stage or snap.scope))),
+		}
+		if d.message and d.message ~= "" then
+			push(children, text("body", d.message))
+		end
+		if d.warning and d.warning ~= "" then
+			push(children, text("warn-line", d.warning))
+		end
+
+		if stageObj and #stageObj.sensors > 0 then
+			local chips = {}
+			for _, s in ipairs(stageObj.sensors) do
+				local tone = s.status == "passed" and "green" or (s.status == "failed" and "red" or "amber")
+				local lbl = s.name .. (s.blocking and " (blocking)" or "") .. " · " .. s.status
+				push(chips, tag(lbl, tone))
+			end
+			push(children, box("row wrap", chips))
+		end
+
+		local actionBtns = {}
+		for i, ch in ipairs(gateChoices) do
+			local cls = (ch.primary or i == 1) and "cta" or "soft"
+			push(actionBtns, btn(ch.label, "gate_reply=" .. tostring(i), cls, nil, false, "gate_" .. tostring(i)))
+		end
+		push(children, box("row wrap", actionBtns))
+		push(children, text("sub", "Sends your literal reply to the bound agent pane so aidlc-record-human-turn logs HUMAN_TURN."))
+		return box("sheet banner gate-banner", children)
 	end
 
-	local heroCls = "sheet" .. (node.state == "drift_blocked" and " drift-hero" or (node.state == "locked_contract" and " locked-hero" or ""))
-	table.insert(children, box(heroCls, {
+	if d.kind == "ask" then
+		local children = {
+			box("between", {
+				text("eyebrow blue-text", "ENGINE ASK · " .. string.upper(tostring(d.askType or "QUESTION"))),
+				d.stage and tag(d.stage, "blue") or nil,
+			}),
+			text("title", d.title or d.prompt or "The engine is waiting for your choice"),
+		}
+		if d.prompt and d.title and d.prompt ~= d.title then
+			push(children, text("body", d.prompt))
+		elseif d.message and d.message ~= "" then
+			push(children, text("body", d.message))
+		end
+		local optBtns = {}
+		for i, opt in ipairs(d.options or {}) do
+			push(optBtns, btn(opt.label, "ask_reply=" .. tostring(i), i == 1 and "cta" or "soft", nil, false, "ask_" .. tostring(i)))
+		end
+		push(optBtns, btn("Type custom reply...", "prompt_redirect", "link"))
+		push(children, box("row wrap", optBtns))
+		return box("sheet banner ask-banner", children)
+	end
+
+	if d.kind == "parked" then
+		return box("sheet banner warn-banner", {
+			box("between", {
+				text("eyebrow amber-text", "WORKFLOW PARKED"),
+				btn("Resume (" .. prefix .. " --resume)", "cmd_resume", "cta"),
+			}),
+			text("body", d.message or ("This run is parked at " .. tostring(snap.currentStatus.currentStage) .. ". Resume to continue the loop.")),
+		})
+	end
+
+	if d.kind == "error" then
+		return box("sheet banner gate-banner", {
+			text("eyebrow red-text", "ENGINE ERROR"),
+			text("body", d.message or "The engine stopped with an error."),
+		})
+	end
+
+	if d.kind == "notice" or d.kind == "done" then
+		return box("sheet banner " .. (d.kind == "done" and "ok-banner" or "ask-banner"), {
+			text("eyebrow", string.upper(d.kind)),
+			text("body", d.message or (d.kind == "done" and "Workflow or stage completed." or "")),
+		})
+	end
+
+	return box("sheet banner", {
 		box("between", {
-			text("eyebrow", `{string.sub(node.stratum, 1, 2)} · {node.code or node.engineKind}`),
-			tag(node.badgeText or st[1], st[2], st[4]),
+			text("eyebrow blue-text", "ACTIVE DIRECTIVE · " .. string.upper(d.kind)),
+			d.stage and tag(d.stage, "blue") or nil,
 		}),
-		text("headline", roleText(node, "title")),
-		text("body", roleText(node, "subtitle")),
-		box("stack", prims),
-		box("row wrap controls-foot", deepLinks),
+		text("body", d.message or ("Agent executing " .. tostring(d.stage or snap.currentStatus.currentStage))),
+	})
+end
+
+local function renderScopeLauncher(snap)
+	local prefix = snap.config.commandPrefix
+	local cards = {}
+	for _, sc in ipairs(Reader.SCOPES) do
+		push(cards, box("scope-card tone-" .. sc.tone, {
+			box("between", {
+				text("small-title", sc.id),
+				tag(sc.humanStops > 0 and (tostring(sc.humanStops) .. " gate") or "0 gates", sc.humanStops > 0 and "red" or "quiet"),
+			}),
+			text("body", sc.useFor),
+			text("stamp", sc.chain),
+			text("sub", sc.stageCount .. " · " .. sc.endResult),
+			btn("Start " .. sc.id, "start_scope=" .. sc.id, "soft"),
+		}))
+	end
+	return box("sheet hero", {
+		box("between", {
+			text("eyebrow", snap.foundRoot and "START A RUN" or "NO RECORD ROOT FOUND"),
+			tag(snap.config.rootDir .. " · " .. prefix, "quiet"),
+		}),
+		text("headline", snap.foundRoot and "Six scopes, step by step." or ("No " .. snap.config.rootDir .. "/ folder in this workspace yet")),
+		text("body", snap.foundRoot
+			and "Pick a scope to launch in your bound agent pane, or run compose for a custom plan."
+			or ("Checked " .. snap.config.workspace .. ". Click Config to point at another root directory or start a run directly.")),
+		box("scope-grid", cards),
+		box("row wrap", {
+			btn("Compose custom plan (" .. prefix .. " compose)", "start_scope=compose", "cta"),
+			btn("Stand-alone & utility commands", "commands", "soft"),
+			btn("Configure root / prefix", "configure", "link"),
+		}),
+	})
+end
+
+local function renderStageRail(snap, selected)
+	local skippedCount = 0
+	for _, st in ipairs(snap.stages) do
+		if st.plan == "SKIP" then skippedCount += 1 end
+	end
+
+	local railRows = {
+		box("between", {
+			text("section", "Stages"),
+			skippedCount > 0 and btn(shared.showSkipped and ("Hide SKIP (" .. skippedCount .. ")") or ("Show SKIP (" .. skippedCount .. ")"), "toggle_skip", "link") or nil,
+		}),
+	}
+
+	local stagesByPhase = {}
+	for _, st in ipairs(snap.stages) do
+		if shared.showSkipped or st.plan ~= "SKIP" then
+			stagesByPhase[st.phase] = stagesByPhase[st.phase] or {}
+			table.insert(stagesByPhase[st.phase], st)
+		end
+	end
+
+	for _, ph in ipairs(snap.phases) do
+		local list = stagesByPhase[ph.id]
+		if list and #list > 0 then
+			push(railRows, box("between phase-head", {
+				text("eyebrow", ph.label),
+				tag(ph.status, PHASE_TONE[ph.status] or "quiet"),
+			}))
+			for _, st in ipairs(list) do
+				local sm = STATE_META[st.state] or STATE_META.pending
+				local isSel = selected and selected.slug == st.slug
+				local totalS, passedS, failedS = sensorSummary(st.sensors)
+				local badges = {}
+				if st.plan == "SKIP" then
+					push(badges, tag("SKIP", "quiet"))
+				end
+				if st.validity and st.validity ~= "current" then
+					push(badges, tag(st.validity, "amber"))
+				end
+				if totalS > 0 then
+					push(badges, tag(tostring(passedS) .. "/" .. tostring(totalS), failedS > 0 and "red" or "green"))
+				end
+				local rowMeta = {
+					box("row stage-left", {
+						text("marker tone-" .. sm.tone, sm.marker),
+						box("grow", {
+							text("small-title", st.number .. " " .. st.title),
+							text("stamp", st.slug),
+						}),
+					}),
+					#badges > 0 and box("row", badges) or nil,
+				}
+				push(railRows, btn(st.title, "stage=" .. st.slug, "record" .. (isSel and " selected" or "") .. (st.plan == "SKIP" and " muted-row" or ""), {
+					box("between", rowMeta),
+				}, false, "st_" .. st.slug))
+			end
+		end
+	end
+
+	push(railRows, box("row wrap rail-foot", {
+		btn("New run", "start_run", "soft"),
+		btn("Redirect...", "prompt_redirect", "soft"),
 	}))
 
-	-- Context Queue below the active sheet
-	if snap.queue and #snap.queue > 0 then
-		local qRows = { box("between", { text("section-head", "Active Queue"), text("stamp", `{#snap.queue} tracked`) }) }
-		for _, qi in ipairs(snap.queue) do
-			local qTitle = (qi.roleCopy and qi.roleCopy[shared.role] and qi.roleCopy[shared.role].title) or qi.id
-			table.insert(qRows, btn(qTitle, "qsel=" .. qi.nodeId .. "|" .. qi.stratum, "queue-item" .. (qi.nodeId == shared.selectedNodeId and " selected" or ""), {
-				box("between", { text("card-title", qTitle), tag(qi.statusLabel, qi.statusTone) }),
-				text("stamp", qi.progressText),
+	return box("rail", { box("sheet detail", railRows) })
+end
+
+local function renderQuestionsCard(snap, stage)
+	if #stage.questionFiles == 0 then return nil end
+	local activeQPath = stage.questionFiles[1]
+	for _, p in ipairs(stage.questionFiles) do
+		if p == shared.selectedQuestionFile then activeQPath = p break end
+	end
+	local questions = Reader.readQuestions(activeQPath)
+	if #questions == 0 then return nil end
+
+	local resolvedCount = 0
+	for _, q in ipairs(questions) do
+		if q.resolved then resolvedCount += 1 end
+	end
+
+	local fileName = string.match(activeQPath, "([^/]+)$") or activeQPath
+	local rows = {
+		box("between", {
+			box("row", {
+				text("section", "Questions · " .. fileName),
+				tag(tostring(resolvedCount) .. "/" .. tostring(#questions) .. " answered", resolvedCount == #questions and "green" or "amber"),
+			}),
+			box("row", {
+				btn("Open file", "open_path=" .. activeQPath, "link"),
+				btn("Send \"done\" to agent", "send_done", "cta"),
+			}),
+		}),
+		text("sub", "Clicking an option patches [Answer]: losslessly in place. AIDLCX has no file watcher — click Send \"done\" when finished so HUMAN_TURN fires."),
+	}
+
+	for _, q in ipairs(questions) do
+		local qBody = {
+			box("between", {
+				text("small-title", "Q" .. q.number .. " · " .. q.title),
+				q.resolved and tag("Answered", "green") or tag("Open", "amber"),
+			}),
+		}
+		if q.prompt ~= q.title then
+			push(qBody, text("body", q.prompt))
+		end
+		if q.answerValue ~= "" then
+			push(qBody, text("answer-line", "[Answer]: " .. q.answerValue))
+		end
+		local optList = {}
+		for _, opt in ipairs(q.options) do
+			local selected = opt.checked
+			local act = opt.isOther
+				and ("q_other=" .. q.id .. "|" .. opt.key .. "|" .. activeQPath)
+				or ("q_pick=" .. q.id .. "|" .. opt.key .. "|" .. activeQPath)
+			push(optList, btn(opt.key .. ". " .. opt.label, act, "option" .. (selected and " chosen" or ""), nil, false, q.id .. "_" .. opt.key))
+		end
+		push(qBody, box("flow compact", optList))
+		push(rows, box("question-card", qBody))
+	end
+
+	return box("sheet detail", rows)
+end
+
+local function renderSensorsCard(stage)
+	if #stage.sensors == 0 then return nil end
+	local total, passed, failed = sensorSummary(stage.sensors)
+	local rows = {
+		box("between", {
+			text("section", "Sensors"),
+			tag(tostring(passed) .. "/" .. tostring(total) .. " passed", failed > 0 and "red" or "green"),
+		}),
+	}
+	for _, s in ipairs(stage.sensors) do
+		local tone = s.status == "passed" and "green" or (s.status == "failed" and "red" or "amber")
+		push(rows, box("sensor-row", {
+			box("between", {
+				box("row", {
+					text("small-title", s.name),
+					s.blocking and tag("blocking", "red") or nil,
+				}),
+				tag(s.status, tone),
+			}),
+			s.summary and text("sub", s.summary) or nil,
+		}))
+	end
+	return box("sheet detail", rows)
+end
+
+local function renderArtifactsCard(stage)
+	if #stage.artifacts == 0 then
+		return box("sheet detail", {
+			text("section", "Artifacts"),
+			text("sub", "No stage artifacts written to disk yet for " .. stage.slug .. "."),
+		})
+	end
+
+	local chosen = stage.artifacts[1]
+	for _, a in ipairs(stage.artifacts) do
+		if a.absPath == shared.selectedArtifact then
+			chosen = a
+			break
+		end
+	end
+
+	local tabs = {}
+	for _, a in ipairs(stage.artifacts) do
+		local active = (a.absPath == chosen.absPath)
+		push(tabs, btn(a.name, "artifact=" .. a.absPath, "choice" .. (active and " chosen" or ""), nil, false, "art_" .. a.relPath))
+	end
+
+	local raw = Reader.readArtifact(chosen.absPath) or ""
+	local preview
+	if chosen.kind == "md" then
+		preview = u.md(raw)
+	elseif chosen.kind == "json" then
+		local tree = tern.parse.json_tree(raw)
+		preview = tree or u.code(raw, "json")
+	elseif chosen.kind == "jsonl" then
+		preview = u.code(raw, "json")
+	else
+		preview = u.code(raw, "text")
+	end
+
+	return box("sheet detail", {
+		box("between", {
+			text("section", "Artifacts (" .. tostring(#stage.artifacts) .. ")"),
+			btn("Open in Docs", "open_path=" .. chosen.absPath, "soft"),
+		}),
+		box("row wrap artifact-tabs", tabs),
+		text("stamp", chosen.relPath),
+		box("artifact-body", { preview }),
+	})
+end
+
+local function renderStageDetail(snap, stage)
+	local prefix = snap.config.commandPrefix
+	local sm = STATE_META[stage.state] or STATE_META.pending
+	local headerMeta = {
+		box("between", {
+			box("row", {
+				text("eyebrow", "STAGE " .. stage.number .. " · " .. string.upper(stage.phase)),
+				tag(sm.marker .. " " .. sm.label, sm.tone),
+				tag(stage.plan, "quiet"),
+				stage.validity and tag(stage.validity, stage.validity == "current" and "green" or "amber") or nil,
+			}),
+			text("stamp", stage.agent or ""),
+		}),
+		text("headline", stage.title),
+	}
+	if snap.requestText and stage.slug == snap.currentStatus.currentStage then
+		push(headerMeta, text("body", "Request: " .. snap.requestText))
+	end
+	if snap.verificationCommand and (stage.slug == "requirements-analysis" or stage.slug == "build-and-test") then
+		push(headerMeta, box("pair", { text("muted", "Verification command"), text("stamp", snap.verificationCommand) }))
+	end
+	if snap.deployLedgerCount > 0 and string.sub(stage.slug, 1, 7) == "deploy-" then
+		push(headerMeta, box("pair", { text("muted", "Deploy ledger"), text("stamp", tostring(snap.deployLedgerCount) .. " entries in deploy-ledger.jsonl") }))
+	end
+
+	local actions = {
+		btn("Redirect in plain words...", "prompt_redirect", "soft"),
+		btn("Jump (" .. prefix .. " --stage " .. stage.slug .. ")", "jump_stage=" .. stage.slug, "link"),
+	}
+	if stage.standalone then
+		push(actions, btn("Run alone (" .. prefix .. "-" .. stage.slug .. ")", "run_alone=" .. stage.slug, "cta"))
+	end
+	push(headerMeta, box("row wrap controls", actions))
+
+	local cards = {
+		renderDirectiveBanner(snap),
+		box("sheet hero", headerMeta),
+		renderQuestionsCard(snap, stage),
+		renderSensorsCard(stage),
+		renderArtifactsCard(stage),
+	}
+
+	local clean = {}
+	for _, c in ipairs(cards) do push(clean, c) end
+	return box("lead", clean)
+end
+
+local function renderMapTab(snap)
+	local prefix = snap.config.commandPrefix
+	local cli = snap.config.cliBin
+	local sections = {}
+
+	-- 1. Compiled Stage Flow (`runtime-graph.json` + `aidlc-state.md`)
+	local phaseCols = {}
+	for _, ph in ipairs(snap.phases) do
+		local items = {
+			box("between", {
+				text("eyebrow", ph.label),
+				tag(ph.status, PHASE_TONE[ph.status] or "quiet"),
+			}),
+		}
+		local count = 0
+		for _, st in ipairs(snap.stages) do
+			if st.phase == ph.id and st.plan == "EXECUTE" then
+				count += 1
+				local sm = STATE_META[st.state] or STATE_META.pending
+				push(items, btn(st.title, "open_stage=" .. st.slug, "flow-node tone-" .. sm.tone, {
+					box("between", {
+						text("small-title", st.number .. " " .. st.title),
+						text("marker tone-" .. sm.tone, sm.marker),
+					}),
+					text("stamp", st.slug),
+				}, false, "map_" .. st.slug))
+			end
+		end
+		if count > 0 then
+			push(phaseCols, box("phase-col", items))
+		end
+	end
+
+	push(sections, box("sheet hero", {
+		box("between", {
+			text("section", "Run Stage Graph (" .. (snap.scope ~= "" and snap.scope or "custom") .. ")"),
+			btn("Draw on Whiteboard", "whiteboard", "cta"),
+		}),
+		text("sub", snap.runtimeGraph and "Backed by runtime-graph.json and aidlc-state.md. Click any stage to inspect it." or "Derived from aidlc-state.md EXECUTE stages."),
+		box("phase-grid", phaseCols),
+	}))
+
+	-- 2. Units & Dependencies (only when `unit-of-work*.md` exist)
+	if #snap.units > 0 then
+		local unitCards = {}
+		for _, unit in ipairs(snap.units) do
+			local deps = #unit.dependsOn > 0 and ("Depends on: " .. table.concat(unit.dependsOn, ", ")) or "Root unit (no upstream deps)"
+			local stories = #unit.stories > 0 and ("Stories: " .. table.concat(unit.stories, ", ")) or nil
+			push(unitCards, box("unit-card", {
+				box("between", {
+					text("small-title", unit.id .. " · " .. unit.title),
+					unit.kind and tag(unit.kind, "blue") or nil,
+				}),
+				text("stamp", deps),
+				stories and text("sub", stories) or nil,
+				unit.owner and text("sub", "Lease / owner: " .. unit.owner) or nil,
+				btn("Claim unit (" .. cli .. " team take --unit " .. unit.id .. ")", "claim_unit=" .. unit.id, "soft"),
 			}))
 		end
-		table.insert(children, box("sheet", qRows))
+		push(sections, box("sheet detail", {
+			box("between", {
+				text("section", "Units & Dependencies (" .. tostring(#snap.units) .. ")"),
+				btn("Team board", "cmd_team_board", "link"),
+			}),
+			box("unit-grid", unitCards),
+		}))
 	end
 
-	return children
+	-- 3. CodeKB Maps (only when `spaces/<space>/codekb/<repo>/` exists)
+	if #snap.codeKbRepos > 0 then
+		local repoRows = { text("section", "Space CodeKB Maps (" .. snap.activeSpace .. ")") }
+		for _, r in ipairs(snap.codeKbRepos) do
+			local fileBtns = {}
+			for _, f in ipairs(r.files) do
+				push(fileBtns, btn(f.name, "open_path=" .. f.absPath, "choice", nil, false, "kb_" .. r.repo .. "_" .. f.name))
+			end
+			push(repoRows, box("flow compact", {
+				text("small-title", r.repo .. " (" .. tostring(#r.files) .. " maps)"),
+				box("row wrap", fileBtns),
+			}))
+		end
+		push(sections, box("sheet detail", repoRows))
+	end
+
+	-- 4. Saved Compose Plans (`scopes/*.md`, only when present)
+	if #snap.savedPlans > 0 then
+		local planBtns = {}
+		for _, pl in ipairs(snap.savedPlans) do
+			push(planBtns, btn("Run " .. pl.name, "start_scope=" .. pl.name, "soft"))
+		end
+		push(sections, box("sheet detail", {
+			text("section", "Saved Plans (" .. snap.config.rootDir .. "/scopes/)"),
+			box("row wrap", planBtns),
+		}))
+	end
+
+	-- 5. Scope Handoff Reference
+	push(sections, box("sheet detail", {
+		text("section", "Scope Handoff Chain"),
+		text("stamp", "discover --(spec)--> build --(PR)--> review - -(merged work)- -> deploy"),
+		text("stamp", "test --(TF-n leads)--> fix --(PR)--> review"),
+		box("row wrap", {
+			btn("Start new run (" .. prefix .. ")", "start_run", "soft"),
+			btn("All stand-alone & utility commands", "commands", "link"),
+		}),
+	}))
+
+	return box("flow", sections)
+end
+
+local function renderAuditDrawer(snap)
+	if not shared.showAudit then return nil end
+	local prefix = snap.config.commandPrefix
+	local cli = snap.config.cliBin
+	local hooks = {}
+	for _, h in ipairs(snap.hooksHealth) do
+		push(hooks, tag(h.name .. " · " .. h.stamp, "quiet"))
+	end
+	local evRows = {}
+	for i = #snap.auditEvents, math.max(1, #snap.auditEvents - 14), -1 do
+		local ev = snap.auditEvents[i]
+		push(evRows, box("audit-row", {
+			text("stamp", string.sub(ev.timestamp, 12, 19)),
+			tag(ev.event, ev.event == "STAGE_AWAITING_APPROVAL" and "red" or (ev.event == "GATE_APPROVED" and "green" or "quiet")),
+			text("sub grow", ev.detail or ""),
+		}))
+	end
+	if #evRows == 0 then
+		push(evRows, text("sub", "No audit events recorded yet."))
+	end
+
+	return box("sheet detail", {
+		box("between", {
+			text("section", "Audit Log & Engine Health"),
+			box("row", {
+				btn(prefix .. " --status", "cmd_status", "soft"),
+				btn(cli .. " --doctor", "cmd_doctor", "soft"),
+			}),
+		}),
+		box("row wrap", {
+			tag("Stop hook holds: " .. tostring(snap.stopHookBlocks), snap.stopHookBlocks > 0 and "amber" or "quiet"),
+			snap.humanTurnTs and tag("human-turn: " .. snap.humanTurnTs, "quiet") or nil,
+			snap.engineTouchTs and tag("engine-touch: " .. snap.engineTouchTs, "quiet") or nil,
+		}),
+		#hooks > 0 and box("row wrap", hooks) or nil,
+		box("flow compact", evRows),
+	})
 end
 
 local function view(state, cx)
 	mounted[cx.pane].cx = cx
-	ensureDriver(cx.cwd)
+	if not cachedCwd and cx.cwd and cx.cwd ~= "" then
+		cachedCwd = cx.cwd
+	end
+	if not cachedSnap then
+		reload(true)
+	end
+	local snap = cachedSnap
+	local children = {}
+	for _, h in ipairs(renderHeader(snap)) do push(children, h) end
 
-	local children = { renderHeader(state.isWorkbench) }
-	if not snap then
-		table.insert(children, box("sheet", {
-			text("headline", problem and "AI-DLC Adapter Offline" or "Connecting to AI-DLC Adapter"),
-			text("body", problem and `{problem}. Retrying automatically.` or "Loading workspace topology and capabilities."),
-		}))
+	if not snap.runPath then
+		push(children, renderScopeLauncher(snap))
+	elseif shared.tab == "map" then
+		push(children, renderMapTab(snap))
 	else
-		local bodyItems = state.isWorkbench and renderWorkbench() or renderAtlas()
-		for _, item in ipairs(bodyItems) do
-			if item then table.insert(children, item) end
+		local selected = findStage(snap, shared.selectedStage) or defaultStage(snap)
+		if selected then
+			push(children, box("columns", {
+				renderStageRail(snap, selected),
+				renderStageDetail(snap, selected),
+			}))
+		else
+			push(children, renderScopeLauncher(snap))
 		end
 	end
 
-	local layoutMode = cx.cols >= 116 and "wide" or cx.cols < 66 and "small" or "split"
-	return { main = u.col({ box("aidlc " .. layoutMode, children) }) }
+	push(children, renderAuditDrawer(snap))
+
+	local mode = cx.cols >= 118 and "wide" or (cx.cols < 68 and "small" or "split")
+	return { main = u.col({ box("aidlc " .. mode, children) }) }
 end
 
 local function event(state, ev, cx)
 	if ev.ev ~= "action" then return end
 	local act, val = ev.act, ev.value
 
-	if act == "role" and type(val) == "string" then
-		shared.role = val
-		renderAll()
+	if act == "refresh" or act == "win_refresh" then
+		reload(true)
 		return
-	elseif act == "zoom" and type(val) == "string" then
-		shared.zoom = val
-		shared.fenceMode = false
-		local inZoom = nodesInStratum(val)
-		if #inZoom > 0 then
-			local keep = false
-			for _, n in ipairs(inZoom) do if n.id == shared.selectedNodeId then keep = true break end end
-			if not keep then shared.selectedNodeId = inZoom[1].id end
-		end
-		renderAll()
+	elseif act == "win_select_intent" and type(val) == "string" then
+		shared.intentOverride = val ~= "" and val or nil
+		shared.selectedStage = nil
+		shared.selectedArtifact = nil
+		shared.selectedQuestionFile = nil
+		reload(true)
 		return
-	elseif act == "addendum" and type(val) == "string" then
-		shared.addendum = val
-		renderAll()
-		return
-	elseif act == "ripple" then
-		shared.rippleOn = not shared.rippleOn
-		renderAll()
-		cx:open(scheme .. "whiteboard/focus/" .. tostring(shared.selectedNodeId or ""))
-		return
-	elseif act == "fencemode" then
-		shared.fenceMode = not shared.fenceMode
-		renderAll()
-		return
-	elseif act == "cancel_confirm" then
-		shared.confirmGateId, shared.confirmActionId = nil, nil
-		renderAll()
-		return
-	elseif act == "open_wb" then
-		cx:open(scheme .. "open/workbench")
-		return
-	elseif act == "open_atlas" then
-		cx:open(scheme .. "open/atlas")
-		return
-	elseif act == "wb_sync" then
-		publishKv()
-		cx:open(scheme .. "whiteboard/sync")
-		return
-	elseif act == "wb_pull" then
-		cx:open(scheme .. "whiteboard/pull")
-		return
-	elseif act == "drift_check" then
-		publishKv()
-		cx:open(scheme .. "drift/check")
-		return
-	elseif act == "opendoc" and type(val) == "string" then
-		cx:open(scheme .. "doc/open?path=" .. val)
-		return
-	elseif act == "opengit" and type(val) == "string" then
-		cx:open(scheme .. "git/open?path=" .. val)
-		return
-	elseif act == "launch_agent" and type(val) == "string" then
-		publishKv()
-		cx:open(scheme .. "agent/launch/" .. val)
-		return
-	elseif act == "win_select" and type(val) == "string" then
-		local n = findNode(val)
-		if n then
-			shared.selectedNodeId = n.id
-			shared.zoom = n.stratum
-			renderAll()
-		end
-		return
-	elseif act == "win_drift" then
-		local pkt = tern.kv.get("aidlc_win_drift")
-		if pkt and activeDriver then
-			dispatchCommand(cx, {
-				cmd = "ingest_telemetry",
-				source = "git",
-				payload = pkt,
-			}, function()
-				shared.zoom = "Z3_EXECUTION"
-				if pkt.unitId then shared.selectedNodeId = "exec_" .. tostring(pkt.unitId) end
-			end)
-		end
-		return
-	elseif act == "win_agent" then
-		local pkt = tern.kv.get("aidlc_win_agent")
-		if pkt and activeDriver then
-			dispatchCommand(cx, { cmd = "ingest_telemetry", source = "agent", payload = pkt })
-		end
-		return
-	elseif act == "win_other" then
-		local pkt = tern.kv.get("aidlc_win_other")
-		if pkt and snap then
-			dispatchCommand(cx, {
-				cmd = "answer_choice",
-				expectedRevision = snap.revision,
-				nodeId = pkt.nodeId,
-				sectionId = pkt.sectionId,
-				selectedIds = {},
-				customText = pkt.text,
-				actorRole = shared.role,
-			})
-		end
-		return
-	end
-
-	if not snap then return end
-
-	if act == "space" and type(val) == "string" then
-		shared.selectedNodeId = nil
-		shared.scrubRev = "live"
-		dispatchCommand(cx, { cmd = "select_space", spaceId = val })
-	elseif act == "node" and type(val) == "string" then
-		local n = findNode(val)
-		if n then
-			if shared.selectedNodeId == n.id and hasZoomChild(n.stratum) then
-				-- Second click on selected node zooms in smoothly
-				local nextZ = hasZoomChild(n.stratum)
-				if nextZ then
-					shared.zoom = nextZ
-					local nextNodes = nodesInStratum(nextZ)
-					if #nextNodes > 0 then shared.selectedNodeId = nextNodes[1].id end
-				end
+	elseif act == "win_patch_other" and type(val) == "string" then
+		local qId, optKey, filePath, custom = string.match(val, "^([^|]+)|([^|]+)|([^|]+)|(.*)$")
+		if qId and filePath then
+			local ok, err = Reader.patchQuestionFile(filePath, qId, optKey, custom)
+			if ok then
+				cx:toast("success", "Saved [Answer]:", "Click Send \"done\" to advance")
+				reload(true)
 			else
-				shared.selectedNodeId = n.id
-				shared.zoom = n.stratum
-				if n.stratum == "Z0_CAPABILITY" and n.id ~= snap.activeIntentId then
-					dispatchCommand(cx, { cmd = "select_space", spaceId = snap.activeSpaceId, intentId = n.id })
-				end
-			end
-			shared.confirmGateId = nil
-			renderAll()
-			cx:open(scheme .. "whiteboard/focus/" .. tostring(shared.selectedNodeId or ""))
-		end
-	elseif act == "qsel" and type(val) == "string" then
-		local nid, st = string.match(val, "^([^|]+)|(.+)$")
-		if nid then
-			shared.selectedNodeId = nid
-			if st then shared.zoom = st end
-			renderAll()
-			cx:open(scheme .. "whiteboard/focus/" .. nid)
-		end
-	elseif act == "focus_drift" and type(val) == "string" then
-		for _, d in ipairs(snap.activeDrifts or {}) do
-			if d.id == val then
-				shared.zoom = "Z3_EXECUTION"
-				shared.selectedNodeId = findNode("exec_" .. d.unitNodeId) and ("exec_" .. d.unitNodeId) or d.unitNodeId
-				renderAll()
-				cx:open(scheme .. "open/workbench")
-				return
+				cx:toast("error", "Patch failed", err)
 			end
 		end
-	elseif act == "scrub" and type(val) == "string" then
-		shared.scrubRev = val
-		dispatchCommand(cx, { cmd = "scrub_revision", revisionId = val })
-	elseif act == "halo" then
-		dispatchCommand(cx, { cmd = "edit_topology", expectedRevision = snap.revision, op = "expand_halo", targetId = "halo", payload = {} })
-	elseif act == "fence" and type(val) == "string" then
-		dispatchCommand(cx, { cmd = "edit_topology", expectedRevision = snap.revision, op = "set_fence", targetId = val, payload = {} })
-	elseif act == "reorder_unit" and type(ev.item) == "string" then
-		local uid = string.gsub(ev.item, "^card_", "")
-		dispatchCommand(cx, { cmd = "edit_topology", expectedRevision = snap.revision, op = "move_unit_wave", targetId = uid, payload = { index = ev.value } })
-	elseif act == "answer" and type(val) == "string" then
-		local nid, sid, oid = string.match(val, "^([^|]+)|([^|]+)|(.+)$")
-		if nid and sid and oid then
-			dispatchCommand(cx, {
-				cmd = "answer_choice",
-				expectedRevision = snap.revision,
-				nodeId = nid,
-				sectionId = sid,
-				selectedIds = { oid },
-				actorRole = shared.role,
-			})
-		end
-	elseif act == "other" and type(val) == "string" then
-		local nid, sid = string.match(val, "^([^|]+)|(.+)$")
-		if nid and sid then
-			tern.kv.set("aidlc_pending_other", { nodeId = nid, sectionId = sid })
-			cx:open(scheme .. "prompt/other")
-		end
-	elseif act == "tune" and type(val) == "string" then
-		local nid, sid, cid, dir = string.match(val, "^([^|]+)|([^|]+)|([^|]+)|([+-])$")
-		local node = findNode(nid)
-		if node and sid and cid and dir then
-			for _, sec in ipairs(node.inspectorSections or {}) do
-				if sec.id == sid and sec.kind == "tuner_set" then
-					for _, c in ipairs(sec.controls or {}) do
-						if c.id == cid and c.type == "stepper" then
-							local delta = (dir == "+" and 1 or -1) * (c.step or 1)
-							local nextVal = math.clamp((c.value or 0) + delta, c.min or 0, c.max or 100)
-							nextVal = math.floor(nextVal * 100 + 0.5) / 100
-							dispatchCommand(cx, {
-								cmd = "update_tuners",
-								expectedRevision = snap.revision,
-								nodeId = nid,
-								sectionId = sid,
-								values = { [cid] = nextVal },
-							})
-							return
-						end
-					end
-				end
+		return
+	elseif act == "tab" and (val == "run" or val == "map") then
+		shared.tab = val
+	elseif act == "toggle_skip" then
+		shared.showSkipped = not shared.showSkipped
+	elseif act == "toggle_audit" then
+		shared.showAudit = not shared.showAudit
+	elseif act == "stage" and type(val) == "string" then
+		shared.selectedStage = val
+		shared.selectedArtifact = nil
+		shared.selectedQuestionFile = nil
+	elseif act == "open_stage" and type(val) == "string" then
+		shared.selectedStage = val
+		shared.selectedArtifact = nil
+		shared.tab = "run"
+	elseif act == "artifact" and type(val) == "string" then
+		shared.selectedArtifact = val
+	elseif act == "open_path" and type(val) == "string" then
+		openFileInDocs(cx, val)
+		return
+	elseif act == "q_pick" and type(val) == "string" then
+		local qId, optKey, filePath = string.match(val, "^([^|]+)|([^|]+)|(.+)$")
+		if qId and filePath then
+			local ok, err = Reader.patchQuestionFile(filePath, qId, optKey, nil)
+			if ok then
+				cx:toast("success", "Patched [Answer]:", qId .. " -> " .. optKey)
+				reload(true)
+			else
+				cx:toast("error", "Patch failed", err)
 			end
 		end
-	elseif act == "toggle" and type(val) == "string" then
-		local nid, sid, cid = string.match(val, "^([^|]+)|([^|]+)|(.+)$")
-		local node = findNode(nid)
-		if node and sid and cid then
-			for _, sec in ipairs(node.inspectorSections or {}) do
-				if sec.id == sid and sec.kind == "tuner_set" then
-					for _, c in ipairs(sec.controls or {}) do
-						if c.id == cid and c.type == "toggle" then
-							dispatchCommand(cx, {
-								cmd = "update_tuners",
-								expectedRevision = snap.revision,
-								nodeId = nid,
-								sectionId = sid,
-								values = { [cid] = not c.checked },
-							})
-							return
-						end
-					end
-				end
-			end
+		return
+	elseif act == "q_other" and type(val) == "string" then
+		tern.kv.set("aidlc_pending_other", { spec = val, pane = cx.pane, ts = tern.now() })
+		cx:open(scheme .. "prompt-other")
+		return
+	elseif act == "send_done" then
+		sendToPane(cx, "done", "Send done")
+		return
+	elseif act == "gate_reply" and cachedSnap and cachedSnap.activeDirective then
+		local idx = tonumber(val)
+		local d = cachedSnap.activeDirective
+		local scopeMeta = Reader.SCOPE_BY_ID[cachedSnap.scope]
+		local list = (d.options and #d.options > 0) and d.options or (scopeMeta and scopeMeta.gateChoices) or {}
+		local chosen = idx and list[idx]
+		if chosen then
+			sendToPane(cx, chosen.reply or chosen.label, chosen.label)
 		end
-	elseif act == "scsel" and type(val) == "string" then
-		local sid, scid = string.match(val, "^([^|]+)|(.+)$")
-		if sid and scid then
-			shared.activeScenarioBySec[sid] = scid
-			renderAll()
+		return
+	elseif act == "ask_reply" and cachedSnap and cachedSnap.activeDirective then
+		local idx = tonumber(val)
+		local chosen = idx and cachedSnap.activeDirective.options and cachedSnap.activeDirective.options[idx]
+		if chosen then
+			sendToPane(cx, chosen.reply or chosen.label, chosen.label)
 		end
-	elseif act == "scverify" and type(val) == "string" then
-		local nid, sid, scid = string.match(val, "^([^|]+)|([^|]+)|(.+)$")
-		if nid and sid and scid then
-			dispatchCommand(cx, {
-				cmd = "verify_scenario",
-				expectedRevision = snap.revision,
-				nodeId = nid,
-				sectionId = sid,
-				scenarioId = scid,
-			})
-		end
-	elseif act == "arm_gate" and type(val) == "string" then
-		shared.confirmGateId = val
-		renderAll()
-	elseif act == "ratify" and type(val) == "string" then
-		local gid, iHash, tHash = string.match(val, "^([^|]+)|([^|]+)|(.+)$")
-		shared.confirmGateId = nil
-		if gid then
-			dispatchCommand(cx, {
-				cmd = "ratify_gate",
-				expectedRevision = snap.revision,
-				gateId = gid,
-				expectedIntentHash = iHash or "",
-				expectedTopologyHash = tHash or "",
-				actorRole = shared.role,
-			}, function()
-				cx:toast("success", "Gate ratified", gid)
-				cx:open(scheme .. "whiteboard/sync")
-			end)
-		end
-	elseif act == "resolve" and type(val) == "string" then
-		local did, res = string.match(val, "^([^:]+):(.+)$")
-		if did and res then
-			dispatchCommand(cx, {
-				cmd = "resolve_drift",
-				expectedRevision = snap.revision,
-				driftId = did,
-				resolution = res,
-			}, function(out)
-				if out and out.resolution == "revert_and_resume" and out.offendingPath then
-					tern.kv.set("aidlc_revert_req", { path = out.offendingPath, agentPane = out.agentPane })
-					cx:open(scheme .. "drift/revert")
-				end
-				cx:toast("success", "Drift resolved", res)
-			end)
-		end
-	elseif act == "custom" and type(val) == "string" then
-		local nid, aid = string.match(val, "^([^|]+)|(.+)$")
-		if nid and aid then
-			dispatchCommand(cx, {
-				cmd = "invoke_custom",
-				expectedRevision = snap.revision,
-				nodeId = nid,
-				actionId = aid,
-				params = {},
-			}, function(out)
-				if out and out.triggerWindowDriftCheck then
-					cx:open(scheme .. "drift/check")
-				end
-			end)
-		end
-	elseif act == "copy_brief" then
-		local sel = findNode(shared.selectedNodeId)
-		local brief = `[{snap.capabilities.engineDisplayName}] {sel and roleText(sel, "title") or "Workspace"}\nRegime: {snap.regime} · Intent SHA: {tostring(snap.lockStatus.intentHash or "UNLOCKED")} · Topology SHA: {tostring(snap.lockStatus.topologyHash or "UNLOCKED")}`
-		cx:copy(brief)
-		cx:toast("success", "Audit brief copied")
+		return
+	elseif act == "cmd_resume" and cachedSnap then
+		sendToPane(cx, cachedSnap.config.commandPrefix .. " --resume", "Resume run")
+		return
+	elseif act == "cmd_status" and cachedSnap then
+		sendToPane(cx, cachedSnap.config.commandPrefix .. " --status", "Status")
+		return
+	elseif act == "cmd_doctor" and cachedSnap then
+		sendToPane(cx, cachedSnap.config.cliBin .. " --doctor", "Doctor")
+		return
+	elseif act == "cmd_team_board" and cachedSnap then
+		sendToPane(cx, cachedSnap.config.cliBin .. " engine orchestrate team-board", "Team board")
+		return
+	elseif act == "jump_stage" and cachedSnap and type(val) == "string" then
+		sendToPane(cx, cachedSnap.config.commandPrefix .. " --stage " .. val, "Jump to " .. val)
+		return
+	elseif act == "run_alone" and cachedSnap and type(val) == "string" then
+		sendToPane(cx, cachedSnap.config.commandPrefix .. "-" .. val, "Run " .. val)
+		return
+	elseif act == "claim_unit" and cachedSnap and type(val) == "string" then
+		sendToPane(cx, cachedSnap.config.cliBin .. " team take --unit " .. val, "Claim " .. val)
+		return
+	elseif act == "start_scope" and type(val) == "string" then
+		cx:open(scheme .. "start-scope/" .. val)
+		return
+	elseif act == "start_run" then
+		cx:open(scheme .. "start-run")
+		return
+	elseif act == "commands" then
+		cx:open(scheme .. "commands")
+		return
+	elseif act == "bind_pane" then
+		cx:open(scheme .. "bind-pane")
+		return
+	elseif act == "pick_intent" then
+		cx:open(scheme .. "pick-intent")
+		return
+	elseif act == "prompt_redirect" then
+		cx:open(scheme .. "prompt-redirect")
+		return
+	elseif act == "whiteboard" then
+		cx:open(scheme .. "board")
+		return
+	elseif act == "configure" then
+		cx:open(scheme .. "configure")
+		return
 	end
+
+	publishSummary(cachedSnap)
+	cx:render()
 end
 
-local function defineBlock(id: string, isWorkbench: boolean)
-	tern.block.define(id, {
-		font = "sans",
-		mode = "screen",
-		title = function()
-			local eng = (snap and snap.capabilities.engineDisplayName) or "AI-DLC"
-			return isWorkbench and (`{eng} · Workbench`) or (`{eng} · Atlas`)
-		end,
-		init = function(cx, args)
-			local st = { isWorkbench = isWorkbench }
-			mounted[cx.pane] = { state = st, cx = cx }
-			if args and args[1] and args[1] ~= "" then
-				shared.selectedNodeId = args[1]
-			end
-			ensureDriver(cx.cwd)
-			return st
-		end,
-		view = view,
-		event = event,
-	})
-end
+-- Chrome status widget (`tern-aidlc-ui/aidlc-run`)
+tern.chrome.widget("aidlc-run", {
+	name = "AI-DLC Run",
+	description = "Current AI-DLC scope, stage, and open gate/ask indicator",
+	icon = "sparkle",
+	styles = { "text", "bar", "ring" },
+	render = function()
+		local s = tern.kv.get("aidlc_summary")
+		local cmd = "plugin.tern-aidlc-ui.open-run"
+		if type(s) ~= "table" or not s.ok then
+			return { text = "AI-DLC · idle", tone = "muted", command = cmd }
+		end
+		local dKind = s.directiveKind
+		local waiting = (dKind == "present-gate" or dKind == "ask" or dKind == "parked")
+		local label = (s.scope ~= "" and s.scope or "run") .. " · " .. (s.currentStage ~= "" and s.currentStage or "ready")
+		if dKind == "present-gate" then label = label .. " [?]" end
+		local tone = dKind == "present-gate" and "error"
+			or (waiting and "warn" or (s.workflowStatus == "Completed" and "ok" or "accent"))
+		local val = (s.execCount and s.execCount > 0) and (s.doneCount / s.execCount) or 0
+		return {
+			command = cmd,
+			text = label,
+			tone = tone,
+			value = math.clamp(val, 0, 1),
+			card = {
+				{ label = "Space", text = tostring(s.activeSpace or "default") },
+				{ label = "Intent", text = tostring(s.activeIntentId or "none") },
+				{ label = "Scope", text = tostring(s.scope or "none") .. " · " .. tostring(s.workflowStatus or "Idle") },
+				{ label = "Directive", text = tostring(dKind or "none"), href = scheme .. "open" },
+			},
+		}
+	end,
+})
 
-defineBlock("atlas", false)
-defineBlock("workbench", true)
+-- Command lens for `aidlc*` terminal runs
+tern.lens.define("aidlc-cli", {
+	open = function(run)
+		return { cmd = run.command or "", lines = {} }
+	end,
+	line = function(state, line)
+		if #state.lines < 80 then
+			table.insert(state.lines, line.text)
+		end
+	end,
+	finish = function(state, status)
+		state.exitCode = status
+		reload(true)
+	end,
+	view = function(state)
+		local ok = state.exitCode == nil or state.exitCode == 0
+		local tone = state.exitCode == nil and "accent" or (ok and "ok" or "error")
+		local statusText = state.exitCode == nil and "Running" or (ok and "OK" or ("Exit " .. tostring(state.exitCode)))
+		local children = {
+			u.row({ u.badge(statusText, tone), u.button("Open Run Control", { actions = { click = "open_run" } }) }),
+		}
+		if #state.lines > 0 then
+			table.insert(children, u.code(table.concat(state.lines, "\n"), "text"))
+		end
+		return u.card({ u.span("AI-DLC CLI · ", "bold"), u.span(state.cmd, "muted") }, children)
+	end,
+	event = function(state, ev, cx)
+		if ev.ev == "action" and ev.act == "open_run" then
+			cx:open(scheme .. "open")
+		end
+	end,
+})
+
+tern.block.define("run", {
+	font = "sans",
+	mode = "screen",
+	title = function()
+		if cachedSnap and cachedSnap.activeIntentId then
+			return "AI-DLC · " .. cachedSnap.activeIntentId
+		end
+		return "AI-DLC · Run Control"
+	end,
+	init = function(cx, args)
+		if cx.cwd and cx.cwd ~= "" then cachedCwd = cx.cwd end
+		if args and type(args[1]) == "string" and args[1] ~= "" then
+			shared.intentOverride = args[1]
+		end
+		local state = {}
+		mounted[cx.pane] = { state = state, cx = cx }
+		reload(true)
+		startPoller()
+		return state
+	end,
+	view = view,
+	event = event,
+})
+
+tern.on("pane_exited", function(ev)
+	mounted[ev.pane] = nil
+end)
+
+tern.on("unload", function()
+	if pollTimer then
+		pollTimer:cancel()
+		pollTimer = nil
+	end
+end)

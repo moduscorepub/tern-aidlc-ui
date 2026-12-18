@@ -1,0 +1,25 @@
+{
+  "kind": "present-gate",
+  "settled": false,
+  "stage": "requirements-analysis",
+  "scope": "build",
+  "title": "Accept the specification and verification commands",
+  "message": "DOR-001 to DOR-008 and all 4 specification sensors passed. Choose how Construction should proceed.",
+  "options": [
+    {
+      "id": "accept-auto",
+      "label": "Accept and build on its own",
+      "reply": "Accept and build on its own"
+    },
+    {
+      "id": "accept-review",
+      "label": "Accept, review each Construction stage",
+      "reply": "Accept, but review each Construction stage"
+    },
+    {
+      "id": "change-auto",
+      "label": "Change it, then build on its own",
+      "reply": "Change it, then build on its own"
+    }
+  ]
+}

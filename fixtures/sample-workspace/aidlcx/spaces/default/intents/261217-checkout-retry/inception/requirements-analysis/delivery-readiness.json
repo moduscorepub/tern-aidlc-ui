@@ -1,0 +1,15 @@
+{
+  "ready": true,
+  "dorPassed": [
+    "DOR-001",
+    "DOR-002",
+    "DOR-003",
+    "DOR-004",
+    "DOR-005",
+    "DOR-006",
+    "DOR-007",
+    "DOR-008"
+  ],
+  "verificationCommand": "bun test tests/checkout/",
+  "fixVersion": "2.5.0"
+}

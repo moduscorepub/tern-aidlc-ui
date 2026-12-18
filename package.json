@@ -1,17 +1,15 @@
 {
   "name": "tern-aidlc-ui",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Engine-agnostic, clickable AI-DLC topology atlas, decision workbench, and mechanical drift guard for Tern",
+  "description": "Lean, zero-invention Tern Luau Run Control plugin aligned 1:1 with the AI-DLC 1.0.55 runtime footprint",
   "scripts": {
     "typecheck": "bunx tsc --noEmit",
     "audit:clean": "bun run tck/audit_clean.ts",
-    "kill-tests": "bun run tck/kill_tests.ts",
     "tck": "bun run tck/verify.ts",
-    "adapter:sample": "bun run adapters/sample-service-adapter.ts",
-    "probe": "bun run adapters/probe.ts",
-    "verify:e2e": "python3 scripts/verify_tern_e2e.py"
+    "verify:e2e": "python3 scripts/verify_tern_e2e.py",
+    "verify": "bun run typecheck && bun run audit:clean && bun run tck && bun run verify:e2e"
   },
   "devDependencies": {
     "@types/bun": "latest",

@@ -1,0 +1,6 @@
+{
+  "sensor": "contract-change-gate",
+  "status": "passed",
+  "blocking": true,
+  "summary": "No breaking API contract change detected"
+}

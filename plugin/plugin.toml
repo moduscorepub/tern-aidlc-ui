@@ -1,22 +1,16 @@
 schema = 1
 id = "tern-aidlc-ui"
-name = "AI-DLC Control Room"
-version = "1.0.0"
-description = "Engine-agnostic, clickable AI-DLC topology atlas, decision workbench, mechanical drift guard, and synced spatial whiteboard."
+name = "AI-DLC Run Control"
+version = "2.0.0"
+description = "Native Tern run control for AI-DLC 1.0.55: 6 scopes, 5 phases, 32 stages, active directives, lossless [Answer]: questions, sensors, and unit whiteboard."
 icon = "sparkle"
 host = "host.luau"
 window = "window.luau"
 styles = ["styles.css"]
 
 [[blocks]]
-id = "atlas"
-title = "AI-DLC · Topology Atlas"
-icon = "sparkle"
-palette = true
-
-[[blocks]]
-id = "workbench"
-title = "AI-DLC · Decision Workbench"
+id = "run"
+title = "AI-DLC · Run Control"
 icon = "sparkle"
 palette = true
 

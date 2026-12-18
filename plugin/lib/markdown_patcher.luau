@@ -1,6 +1,8 @@
 --!nonstrict
--- Lossless Markdown question / [Answer]: parser and patcher.
--- Preserves every untouched line, comment, blank line, and code fence bit-for-bit.
+-- Lossless Markdown `*-questions.md` parser and `[Answer]:` patcher for AI-DLC 1.0.55.
+-- Supports both canonical lettered options (`A. ...`, `B. ...`, `X. Other (please specify)`)
+-- and checkbox options (`- [ ] ...`). Preserves every untouched line, blank line,
+-- comment, and code fence byte-for-byte.
 
 local M = {}
 
@@ -32,36 +34,69 @@ end
 
 export type ParsedOption = {
 	id: string,
+	key: string,
 	label: string,
 	lineIndex: number,
 	checked: boolean,
+	isCheckbox: boolean,
+	isOther: boolean,
 }
 
 export type ParsedQuestion = {
 	id: string,
+	number: string,
 	title: string,
 	prompt: string,
 	headingLine: number,
 	answerLine: number?,
 	answerValue: string,
 	options: { ParsedOption },
-	selectedIds: { string },
+	selectedKeys: { string },
 	resolved: boolean,
 }
 
-function M.parseQuestions(src: string, opts: {
-	questionHeading: string?,
-	optionBullet: string?,
-	answerMarker: string?,
-}?): { ParsedQuestion }
-	local cfg = opts or {}
-	local qPat = cfg.questionHeading or "^##+%s+Q(%d+)[:.]%s*(.+)$"
-	local optPat = cfg.optionBullet or "^%-%s*%[([ xX])%]%s*(.+)$"
-	local ansPat = cfg.answerMarker or "^%[Answer%]:%s*(.*)$"
+local function matchQuestionHeading(line: string): (string?, string?)
+	-- Matches `## Q1: Title`, `### Q1. Title`, `## Question 1: Title`, `### 1. Title`
+	local num, title = string.match(line, "^##+%s+[Qq]uestion%s+(%d+)[:.)%-]?%s*(.*)$")
+	if num then return num, title end
+	num, title = string.match(line, "^##+%s+[Qq](%d+)[:.)%-]?%s*(.*)$")
+	if num then return num, title end
+	num, title = string.match(line, "^##+%s+(%d+)[.):]%s+(.+)$")
+	if num then return num, title end
+	return nil, nil
+end
 
+local function matchOptionLine(line: string): (string?, string?, boolean, boolean)
+	-- 1. Checkbox bullet: `- [ ] A. Label` or `- [x] Label`
+	local mark, rest = string.match(line, "^%s*%-%s*%[([ xX])%]%s*(.+)$")
+	if mark and rest then
+		local letter, after = string.match(rest, "^%*?%*?([A-Za-z])%*?%*?[:.)]%s+(.+)$")
+		if letter and after then
+			return string.upper(letter), trim(after), (mark == "x" or mark == "X"), true
+		end
+		return nil, trim(rest), (mark == "x" or mark == "X"), true
+	end
+	-- 2. Canonical lettered option: `A. Label`, `- A. Label`, `**A)** Label`, `X. Other (please specify)`
+	local letter, label = string.match(line, "^%s*%-?%s*%*?%*?([A-Za-z])%*?%*?[.)]%s+(.+)$")
+	if letter and label then
+		return string.upper(letter), trim(label), false, false
+	end
+	letter, label = string.match(line, "^%s*%-?%s*%*?%*?([A-Za-z])%*?%*?:%s+(.+)$")
+	if letter and label then
+		return string.upper(letter), trim(label), false, false
+	end
+	return nil, nil, false, false
+end
+
+local function isOtherLabel(key: string, label: string): boolean
+	local lower = string.lower(label)
+	return key == "X" or string.find(lower, "other", 1, true) ~= nil
+end
+
+function M.parseQuestions(src: string): { ParsedQuestion }
 	local lines = splitLines(src)
-	local questions = {}
-	local current = nil
+	local questions: { ParsedQuestion } = {}
+	local current: ParsedQuestion? = nil
 	local inFence = false
 
 	for idx, line in ipairs(lines) do
@@ -71,52 +106,53 @@ function M.parseQuestions(src: string, opts: {
 		end
 		if inFence then continue end
 
-		local qNum, qTitle = string.match(line, qPat)
-		if qNum and qTitle then
+		local qNum, qTitle = matchQuestionHeading(line)
+		if qNum then
+			local cleanTitle = trim(qTitle or "")
+			if cleanTitle == "" then cleanTitle = "Question " .. qNum end
 			current = {
 				id = "q" .. qNum,
-				title = trim(qTitle),
+				number = qNum,
+				title = cleanTitle,
 				prompt = "",
 				headingLine = idx,
 				answerLine = nil,
 				answerValue = "",
 				options = {},
-				selectedIds = {},
+				selectedKeys = {},
 				resolved = false,
 			}
 			table.insert(questions, current)
 		elseif current then
-			-- Stop absorbing if a top-level heading starts
 			if string.match(line, "^#%s+") then
 				current = nil
 			else
-				local ans = string.match(line, ansPat)
+				local ans = string.match(line, "^%s*%*?%*?%[Answer%]%*?%*?:%s*(.*)$")
 				if ans ~= nil then
 					current.answerLine = idx
 					current.answerValue = trim(ans)
 				else
-					local mark, label = string.match(line, optPat)
-					if mark and label then
+					local key, label, checked, isCheckbox = matchOptionLine(line)
+					if label then
 						local optIdx = #current.options + 1
-						local optId = current.id .. "_opt" .. tostring(optIdx)
-						local checked = (mark == "x" or mark == "X")
+						local optKey = key or string.char(64 + math.min(optIdx, 26))
+						local optId = current.id .. "_" .. optKey
 						table.insert(current.options, {
 							id = optId,
-							label = trim(label),
+							key = optKey,
+							label = label,
 							lineIndex = idx,
 							checked = checked,
+							isCheckbox = isCheckbox,
+							isOther = isOtherLabel(optKey, label),
 						})
 						if checked then
-							table.insert(current.selectedIds, optId)
+							table.insert(current.selectedKeys, optKey)
 						end
 					elseif #current.options == 0 and current.answerLine == nil then
 						local t = trim(line)
-						if t ~= "" and not string.match(t, "^<!%-%-") then
-							if current.prompt == "" then
-								current.prompt = t
-							else
-								current.prompt = current.prompt .. " " .. t
-							end
+						if t ~= "" and not string.match(t, "^<!%-%-") and not string.match(t, "^%-%-%-") then
+							current.prompt = current.prompt == "" and t or (current.prompt .. " " .. t)
 						end
 					end
 				end
@@ -125,14 +161,18 @@ function M.parseQuestions(src: string, opts: {
 	end
 
 	for _, q in ipairs(questions) do
-		if #q.selectedIds == 0 and q.answerValue ~= "" then
+		if q.answerValue ~= "" and #q.selectedKeys == 0 then
+			local leadKey = string.match(q.answerValue, "^([A-Za-z])%s*[:.)%-]?")
+			local upperLead = leadKey and string.upper(leadKey) or nil
 			for _, opt in ipairs(q.options) do
-				if opt.label == q.answerValue then
-					table.insert(q.selectedIds, opt.id)
+				if (upperLead and opt.key == upperLead and (#q.answerValue == 1 or string.sub(q.answerValue, 2, 2):match("[%s:.)%-]")))
+					or opt.label == q.answerValue then
+					table.insert(q.selectedKeys, opt.key)
+					opt.checked = true
 				end
 			end
 		end
-		q.resolved = (#q.selectedIds > 0) or (q.answerValue ~= "")
+		q.resolved = (q.answerValue ~= "") or (#q.selectedKeys > 0)
 		if q.prompt == "" then
 			q.prompt = q.title
 		end
@@ -141,20 +181,17 @@ function M.parseQuestions(src: string, opts: {
 	return questions
 end
 
+-- Patch a single question's `[Answer]:` line (and checkboxes if checkbox format is used).
+-- `optionKey` may be `"A"`, `"B"`, `"X"`, etc.; `customText` is appended when choosing Other or free-form.
 function M.patchAnswer(
 	src: string,
 	questionId: string,
-	selectedIds: { string },
-	customText: string?,
-	opts: {
-		questionHeading: string?,
-		optionBullet: string?,
-		answerMarker: string?,
-	}?
+	optionKey: string?,
+	customText: string?
 ): (string?, string?)
 	local lines, eol = splitLines(src)
-	local questions = M.parseQuestions(src, opts)
-	local target = nil
+	local questions = M.parseQuestions(src)
+	local target: ParsedQuestion? = nil
 	for _, q in ipairs(questions) do
 		if q.id == questionId then
 			target = q
@@ -165,34 +202,45 @@ function M.patchAnswer(
 		return nil, "Question not found: " .. tostring(questionId)
 	end
 
-	local selectedSet = {}
-	for _, sid in ipairs(selectedIds) do
-		selectedSet[sid] = true
-	end
-
-	local chosenLabels = {}
+	local chosenOpt: ParsedOption? = nil
+	local wantKey = optionKey and string.upper(optionKey) or nil
 	for _, opt in ipairs(target.options) do
-		local isSelected = selectedSet[opt.id] == true
+		local isSelected = (wantKey ~= nil and opt.key == wantKey)
 		if isSelected then
-			table.insert(chosenLabels, opt.label)
+			chosenOpt = opt
 		end
-		local mark = isSelected and "x" or " "
-		lines[opt.lineIndex] = string.gsub(lines[opt.lineIndex], "^(%-%s*%[)[ xX](%])", "%1" .. mark .. "%2", 1)
+		if opt.isCheckbox then
+			local line = lines[opt.lineIndex]
+			if line then
+				lines[opt.lineIndex] = string.gsub(line, "^(%s*%-%s*%[)[ xX](%])", "%1" .. (isSelected and "x" or " ") .. "%2", 1)
+			end
+		end
 	end
 
-	local answerStr = table.concat(chosenLabels, "; ")
-	if customText and trim(customText) ~= "" then
-		answerStr = answerStr == "" and trim(customText) or (answerStr .. " | " .. trim(customText))
+	local answerText = ""
+	local cleanCustom = customText and trim(customText) or ""
+	if chosenOpt then
+		if chosenOpt.isOther and cleanCustom ~= "" then
+			answerText = chosenOpt.key .. " - " .. cleanCustom
+		elseif cleanCustom ~= "" then
+			answerText = chosenOpt.key .. " - " .. cleanCustom
+		else
+			answerText = chosenOpt.key .. " - " .. chosenOpt.label
+		end
+	elseif cleanCustom ~= "" then
+		answerText = cleanCustom
 	end
 
-	if target.answerLine then
-		lines[target.answerLine] = "[Answer]: " .. answerStr
+	if target.answerLine and lines[target.answerLine] then
+		local existing = lines[target.answerLine]
+		local prefix = string.match(existing, "^(%s*%*?%*?%[Answer%]%*?%*?:)") or "[Answer]:"
+		lines[target.answerLine] = answerText ~= "" and (prefix .. " " .. answerText) or prefix
 	else
 		local insertAt = target.headingLine + 1
 		if #target.options > 0 then
 			insertAt = target.options[#target.options].lineIndex + 1
 		end
-		table.insert(lines, insertAt, "[Answer]: " .. answerStr)
+		table.insert(lines, insertAt, answerText ~= "" and ("[Answer]: " .. answerText) or "[Answer]:")
 	end
 
 	return table.concat(lines, eol), nil

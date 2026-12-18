@@ -1,93 +1,301 @@
 --!nonstrict
--- 100% Engine-Agnostic Tern 0.9.33 Window Orchestrator.
+-- Lean Window Orchestrator for AI-DLC 1.0.55 Run Control.
 -- Owns:
---   1. Bijective synced cx.whiteboard spatial twin (incremental style + camera pan + pull selection)
---   2. Event-driven mechanical drift watchdog (tern.on("agent_finished") -> cx.git:status -> cx.agents:interrupt)
---   3. Native Tern deep links (cx.docs, cx.git, cx.agents, cx.layout)
---   4. Carly exports & context (aidlc_status, aidlc_drift_check)
+--   1. Pane-safe HUMAN_TURN message delivery (`cx.agents:ask` or `cx:run`)
+--   2. Native pickers & prompts (Start Run, Stand-Alone/Utility Commands, Bind Pane, Intent, Redirect, Config)
+--   3. Real `runtime-graph.json` + Unit DAG Whiteboard drawing (`cx.whiteboard`)
+--   4. Event-driven refresh on `agent_finished` / `command_finished`
+--   5. Carly status export & context
 
-local Matcher = require("./lib/drift_matcher")
+local Reader = require("./lib/aidlc_reader")
 
 local scheme = "tern-aidlc-ui://"
 
-local wbPane: number? = nil
-local wbStructureKey = ""
-local wbNodeToShape: { [string]: string } = {}
-local wbShapeToNode: { [string]: string } = {}
-local wbEdgeToShape: { [string]: string } = {}
-local trackedAgents: { [number]: { unitId: string, worktreePath: string } } = {}
-local driftSeq = 0
-
-local STYLES = {
-	live_adopted = { color = "#097651", fill = "#e4f6f0", label = "Live" },
-	negative_space = { color = "#165ad9", fill = "#edf4ff", label = "Gap", dash = "dashed" },
-	locked_contract = { color = "#4342c7", fill = "#eef0ff", label = "Locked" },
-	executing = { color = "#165ad9", fill = "#e7f1ff", label = "Active" },
-	drift_blocked = { color = "#b43047", fill = "#fdecef", label = "DRIFT" },
-	management_blocker = { color = "#975208", fill = "#fff2da", label = "Blocked" },
-	unchanged = { color = "#5b708b", fill = "#f3f6fa", label = "Baseline" },
-	skipped = { color = "#7c8ea6", fill = "#f6f8fb", label = "Skipped", dash = "dashed" },
+local STATE_COLORS = {
+	completed = { color = "#097651", fill = "#e4f6f0", tag = "[x]" },
+	active = { color = "#165ad9", fill = "#e7f1ff", tag = "[-]" },
+	awaiting_approval = { color = "#b43047", fill = "#fdecef", tag = "[?]" },
+	revising = { color = "#975208", fill = "#fff2da", tag = "[R]" },
+	pending = { color = "#5b708b", fill = "#f3f6fa", tag = "[ ]" },
+	skipped = { color = "#7c8ea6", fill = "#f6f8fb", tag = "[S]", dash = "dashed" },
 }
 
-local function styleOf(state: string)
-	return STYLES[state] or STYLES.unchanged
+local function summary()
+	local s = tern.kv.get("aidlc_summary")
+	return type(s) == "table" and s or nil
 end
 
-local function findPluginPane(cx, shortId: string): number?
-	local kind = "tern-aidlc-ui." .. shortId
-	local tab = cx.session:tab_of(cx.session:focused())
-	for _, pane in ipairs(cx.session:panes()) do
-		if pane.tab == tab and pane.block == kind then
-			return pane.pane
-		end
+local function findRunPane(cx): number?
+	local kind = "tern-aidlc-ui.run"
+	local focused = cx.session:focused()
+	local tab = focused and cx.session:tab_of(focused) or nil
+	for _, p in ipairs(cx.session:panes()) do
+		if tab and p.tab == tab and p.block == kind then return p.pane end
 	end
-	for _, pane in ipairs(cx.session:panes()) do
-		if pane.block == kind then
-			return pane.pane
-		end
+	for _, p in ipairs(cx.session:panes()) do
+		if p.block == kind then return p.pane end
 	end
 	return nil
 end
 
-local function openBlock(cx, shortId: string, nodeId: string?)
-	local kind = "tern-aidlc-ui." .. shortId
-	local existing = findPluginPane(cx, shortId)
+local function openRunBlock(cx, intentId: string?)
+	local existing = findRunPane(cx)
 	if existing then
-		if nodeId then
-			cx.session:event(existing, { ev = "action", act = "win_select", value = nodeId })
+		if intentId then
+			cx.session:event(existing, { ev = "action", act = "win_select_intent", value = intentId })
+		else
+			cx.session:event(existing, { ev = "action", act = "win_refresh" })
 		end
 		cx.layout:focus(existing)
 		return existing
 	end
-	local how = shortId == "workbench" and "beside" or "tab"
-	return cx:new_block(kind, nodeId and { nodeId } or {}, how, { ratio = 0.44 })
+	return cx:new_block("tern-aidlc-ui.run", intentId and { intentId } or {}, "beside", { ratio = 0.48 })
 end
 
-local function whiteboardAlive(cx): boolean
-	if not wbPane then return false end
-	local info = cx.session:pane(wbPane)
-	return info ~= nil and info.kind == "canvas"
-end
-
-local function roleTitle(node, role: string): string
-	if type(node.roleCopy) ~= "table" then return tostring(node.id) end
-	local entry = node.roleCopy[role] or node.roleCopy.architecture or node.roleCopy.business or node.roleCopy.engineering
-	return (entry and entry.title) or tostring(node.id)
-end
-
-local function structureSignature(graph): string
-	local parts = { tostring(graph.activeSpaceId or "") }
-	for _, n in ipairs(graph.topology.nodes or {}) do
-		table.insert(parts, n.id .. ":" .. tostring(n.stratum) .. ":" .. tostring(n.lane))
+local function notifyRefresh(cx)
+	for _, p in ipairs(cx.session:panes()) do
+		if p.block == "tern-aidlc-ui.run" then
+			pcall(function() cx.session:event(p.pane, { ev = "action", act = "win_refresh" }) end)
+		end
 	end
-	for _, e in ipairs(graph.topology.edges or {}) do
-		table.insert(parts, e.id .. ":" .. e.fromId .. "->" .. e.toId)
-	end
-	return tern.sha256(table.concat(parts, "|"))
 end
 
-local function buildFullDiagram(graph)
-	local role = graph.role or "architecture"
+-- Resolve target pane for HUMAN_TURN delivery:
+-- 1. Explicitly bound pane if alive
+-- 2. Running agent pane in same workspace (or any open agent pane)
+-- 3. Terminal pane in same workspace
+local function resolveTargetPane(cx, workspace: string?): (number?, string?)
+	local bound = tern.kv.get("aidlc_bound_pane")
+	if type(bound) == "table" and type(bound.pane) == "number" then
+		local info = cx.session:pane(bound.pane)
+		if info then
+			return bound.pane, info.kind == "agent" and "agent" or "terminal"
+		end
+	end
+
+	local agentsOk, agents = pcall(function() return cx.agents:list() end)
+	if agentsOk and type(agents) == "table" then
+		if workspace and workspace ~= "" then
+			for _, a in ipairs(agents) do
+				if a.state ~= "exited" and a.cwd and string.sub(a.cwd, 1, #workspace) == workspace then
+					return a.pane, "agent"
+				end
+			end
+		end
+		for _, a in ipairs(agents) do
+			if a.state ~= "exited" then
+				return a.pane, "agent"
+			end
+		end
+	end
+
+	for _, p in ipairs(cx.session:panes()) do
+		if p.kind == "terminal" and workspace and workspace ~= "" and p.cwd and string.sub(p.cwd, 1, #workspace) == workspace then
+			return p.pane, "terminal"
+		end
+	end
+	for _, p in ipairs(cx.session:panes()) do
+		if p.kind == "terminal" then
+			return p.pane, "terminal"
+		end
+	end
+	return nil, nil
+end
+
+local function dispatchToPane(cx, textToSend: string, label: string?, workspace: string?)
+	local paneId, kind = resolveTargetPane(cx, workspace)
+	if paneId and kind == "agent" then
+		local ok, err = pcall(function() cx.agents:ask(paneId, textToSend) end)
+		if ok then
+			cx:toast("success", "Sent to agent pane #" .. tostring(paneId), label or textToSend)
+			return
+		end
+		cx:toast("info", "Agent ask fallback: " .. tostring(err))
+	elseif paneId and kind == "terminal" then
+		local ok = pcall(function() cx:run(paneId, textToSend .. "\r") end)
+		if ok then
+			cx:toast("success", "Sent to pane #" .. tostring(paneId), label or textToSend)
+			return
+		end
+	end
+
+	-- Fallback: copy to clipboard so nothing is ever lost
+	cx:copy(textToSend)
+	cx:toast("info", "No bound agent pane · copied to clipboard", textToSend)
+end
+
+local function bindPanePicker(cx)
+	local items = {}
+	local bound = tern.kv.get("aidlc_bound_pane")
+	local boundId = type(bound) == "table" and bound.pane or nil
+
+	local aok, agents = pcall(function() return cx.agents:list() end)
+	if aok and type(agents) == "table" then
+		for _, a in ipairs(agents) do
+			table.insert(items, {
+				label = "Agent #" .. tostring(a.pane) .. (a.command and (" · " .. a.command) or ""),
+				detail = (a.cwd or "") .. " [" .. tostring(a.state) .. "]",
+				group = "Agent panes",
+				current = (boundId == a.pane),
+				pane = a.pane,
+				kind = "agent",
+			})
+		end
+	end
+	for _, p in ipairs(cx.session:panes()) do
+		if p.kind == "terminal" then
+			table.insert(items, {
+				label = "Terminal #" .. tostring(p.pane) .. (p.title and p.title ~= "" and (" · " .. p.title) or ""),
+				detail = p.cwd or "",
+				group = "Terminal panes",
+				current = (boundId == p.pane),
+				pane = p.pane,
+				kind = "terminal",
+			})
+		end
+	end
+	table.insert(items, { label = "Auto-detect pane", detail = "Clear explicit binding", group = "Options", clear = true })
+
+	cx:pick({ placeholder = "Bind target pane for AI-DLC replies", action = "Bind", items = items }):next(function(choice, _, pcx)
+		if not choice or not pcx then return end
+		if choice.clear then
+			tern.kv.set("aidlc_bound_pane", nil)
+			pcx:toast("info", "Pane binding cleared", "Auto-detect active")
+		else
+			tern.kv.set("aidlc_bound_pane", { pane = choice.pane, kind = choice.kind })
+			pcx:toast("success", "Bound pane #" .. tostring(choice.pane), choice.label)
+		end
+		notifyRefresh(pcx)
+	end)
+end
+
+local function startScopePrompt(cx, scopeId: string)
+	local s = summary()
+	local prefix = (s and s.commandPrefix) or "/aidlcx"
+	local ws = s and s.workspace or nil
+	local hint = scopeId == "compose"
+		and "Describe the task for compose..."
+		or ("Describe the request for " .. scopeId .. "...")
+	cx:prompt({ placeholder = hint, action = "Send to pane" }):next(function(val, _, pcx)
+		if not pcx or not val or val == "" then return end
+		local cmd = scopeId == "compose"
+			and (prefix .. ' compose "' .. val .. '"')
+			or (prefix .. ' --scope ' .. scopeId .. ' "' .. val .. '"')
+		dispatchToPane(pcx, cmd, "Start " .. scopeId, ws)
+	end)
+end
+
+local function startRunPicker(cx)
+	local items = {}
+	for _, sc in ipairs(Reader.SCOPES) do
+		table.insert(items, {
+			label = sc.id,
+			detail = sc.useFor .. " · " .. sc.chain,
+			group = "Six scopes",
+			scope = sc.id,
+		})
+	end
+	table.insert(items, {
+		label = "compose",
+		detail = "Custom plan built from task complexity and stage grid",
+		group = "Custom planner",
+		scope = "compose",
+	})
+	cx:pick({ placeholder = "Choose AI-DLC scope", action = "Select", items = items }):next(function(choice, _, pcx)
+		if not choice or not pcx then return end
+		startScopePrompt(pcx, choice.scope)
+	end)
+end
+
+local function commandsPicker(cx)
+	local s = summary()
+	local prefix = (s and s.commandPrefix) or "/aidlcx"
+	local cli = (s and s.cliBin) or "aidlcx"
+	local ws = s and s.workspace or nil
+
+	local items = {
+		{ label = prefix .. " --status", detail = "Show current stage, phase, and validity", group = "Run control", cmd = prefix .. " --status" },
+		{ label = prefix .. " --resume", detail = "Resume a parked workflow", group = "Run control", cmd = prefix .. " --resume" },
+		{ label = cli .. " --doctor", detail = "Check workspace and workflow health", group = "Run control", cmd = cli .. " --doctor" },
+		{ label = cli .. " team share", detail = "Share intent on intent/<id> Draft PR", group = "Team sync", cmd = cli .. " team share" },
+		{ label = cli .. " team sync", detail = "Push/pull updates on shared intent", group = "Team sync", cmd = cli .. " team sync" },
+		{ label = cli .. " team list", detail = "List shared intents in workspace", group = "Team sync", cmd = cli .. " team list" },
+		{ label = cli .. " engine orchestrate team-board", detail = "Read-only view of team Construction leases", group = "Team sync", cmd = cli .. " engine orchestrate team-board" },
+	}
+	for _, c in ipairs(Reader.STANDALONE_COMMANDS) do
+		table.insert(items, { label = prefix .. c.suffix, detail = c.detail, group = c.group, cmd = prefix .. c.suffix })
+	end
+	for _, c in ipairs(Reader.UTILITY_COMMANDS) do
+		table.insert(items, { label = prefix .. c.suffix, detail = c.detail, group = c.group, cmd = prefix .. c.suffix })
+	end
+
+	cx:pick({ placeholder = "Run AI-DLC stand-alone or utility command", action = "Send", items = items }):next(function(choice, _, pcx)
+		if not choice or not pcx then return end
+		dispatchToPane(pcx, choice.cmd, choice.label, ws)
+	end)
+end
+
+local function intentPicker(cx)
+	local s = summary()
+	if not s or not s.intents or #s.intents == 0 then
+		cx:toast("info", "No intents found in this workspace")
+		return
+	end
+	local items = {}
+	for _, it in ipairs(s.intents) do
+		table.insert(items, {
+			label = it.id,
+			detail = (it.scope and (it.scope .. " · ") or "") .. tostring(it.title or ""),
+			current = (it.id == s.activeIntentId),
+			id = it.id,
+		})
+	end
+	cx:pick({ placeholder = "Switch viewed AI-DLC intent", action = "Open", items = items }):next(function(choice, _, pcx)
+		if not choice or not pcx then return end
+		openRunBlock(pcx, choice.id)
+	end)
+end
+
+local function configurePicker(cx)
+	local s = summary()
+	local curRoot = (s and s.rootDir) or "aidlcx"
+	local curPrefix = (s and s.commandPrefix) or "/aidlcx"
+	local curCli = (s and s.cliBin) or "aidlcx"
+	cx:pick({
+		placeholder = "Configure AI-DLC workspace settings",
+		action = "Edit",
+		items = {
+			{ label = "Record root directory", detail = "Current: " .. curRoot, field = "rootDir", value = curRoot },
+			{ label = "Slash command prefix", detail = "Current: " .. curPrefix, field = "commandPrefix", value = curPrefix },
+			{ label = "CLI binary name", detail = "Current: " .. curCli, field = "cliBin", value = curCli },
+			{ label = "Reset overrides to auto-detect", detail = "Clears saved KV overrides", reset = true },
+		},
+	}):next(function(choice, _, pcx)
+		if not choice or not pcx then return end
+		if choice.reset then
+			tern.kv.set("aidlc_config", nil)
+			pcx:toast("info", "AI-DLC config reset to auto-detect")
+			notifyRefresh(pcx)
+			return
+		end
+		pcx:prompt({ placeholder = choice.label, value = choice.value, action = "Save" }):next(function(val, _, qcx)
+			if not qcx or not val or val == "" then return end
+			local cfg = tern.kv.get("aidlc_config")
+			if type(cfg) ~= "table" then cfg = {} end
+			cfg[choice.field] = val
+			tern.kv.set("aidlc_config", cfg)
+			qcx:toast("success", "Saved " .. choice.field, val)
+			notifyRefresh(qcx)
+		end)
+	end)
+end
+
+local function drawWhiteboard(cx)
+	local s = summary()
+	if not s or not s.ok then
+		cx:toast("info", "Open AI-DLC Run Control first")
+		return
+	end
 	local edits = {
 		{ op = "look", look = "clean" },
 		{ op = "paper", paper = "dots" },
@@ -97,432 +305,165 @@ local function buildFullDiagram(graph)
 		table.insert(edits, sh)
 	end
 
-	local z0, z1, z2 = {}, {}, {}
-	for _, n in ipairs(graph.topology.nodes or {}) do
-		if n.stratum == "Z0_CAPABILITY" then table.insert(z0, n)
-		elseif n.stratum == "Z1_SYSTEM" then table.insert(z1, n)
-		elseif n.stratum == "Z2_LIFECYCLE" then table.insert(z2, n) end
+	add({
+		type = "text", x = 36, y = 20, font_size = 20, bold = true, color = "#14243b",
+		text = "AI-DLC Run Map · " .. tostring(s.activeIntentId or "workspace") .. (s.scope ~= "" and (" (" .. s.scope .. ")") or ""),
+	})
+
+	local colX = 36
+	local maxH = 260
+	local placed = {}
+	local prevRef: string? = nil
+
+	for _, ph in ipairs(s.phases or {}) do
+		local colStages = {}
+		for _, st in ipairs(s.stages or {}) do
+			if st.phase == ph.id and st.plan == "EXECUTE" then
+				table.insert(colStages, st)
+			end
+		end
+		if #colStages > 0 then
+			add({ type = "text", x = colX, y = 66, font_size = 13, bold = true, color = "#566880", text = ph.label .. " · " .. ph.status })
+			for i, st in ipairs(colStages) do
+				local sc = STATE_COLORS[st.state] or STATE_COLORS.pending
+				local y = 96 + (i - 1) * 108
+				local ref = "st_" .. st.slug
+				add({
+					type = "rect", ref = ref, x = colX, y = y, w = 228, h = 84,
+					text = sc.tag .. " " .. st.number .. " " .. st.title .. "\n" .. st.slug,
+					font_size = 13, bold = (st.state == "awaiting_approval" or st.state == "active"),
+					color = sc.color, fill = sc.fill, dash = sc.dash,
+					width = (st.state == "awaiting_approval" or st.state == "active") and 3 or 1.5,
+				})
+				placed[st.slug] = ref
+				maxH = math.max(maxH, y + 110)
+				if prevRef then
+					add({ type = "arrow", from_shape = prevRef, to_shape = ref, color = sc.color, width = 1.5, route = "straight" })
+				end
+				prevRef = ref
+			end
+			colX += 276
+		end
 	end
 
-	add({ type = "text", x = 36, y = 20, text = `01   {graph.engineDisplayName} · Capability & Intent (Z0)`, font_size = 20, color = "#14243b", bold = true })
-	add({ type = "text", x = 960, y = 24, text = string.sub(tostring(graph.serverTimeIso or ""), 12, 19) .. " UTC · Synced", font_size = 13, color = "#566880" })
-
-	local nodeBounds: { [string]: { x: number, y: number, w: number, h: number } } = {}
-
-	-- Row 1: Z0 Capabilities
-	for i, n in ipairs(z0) do
-		local st = styleOf(n.state)
-		local x = 36 + ((i - 1) % 4) * 300
-		local y = 64 + math.floor((i - 1) / 4) * 108
-		local focus = (n.id == graph.selectedNodeId)
-		add({
-			type = "rect", ref = "n_" .. n.id, x = x, y = y, w = 272, h = 84,
-			text = `{n.code or "I"} · {n.badgeText or st.label}\n{roleTitle(n, role)}`,
-			font_size = 14, bold = focus, color = st.color, fill = st.fill, dash = st.dash, width = focus and 3 or 1.5,
-		})
-		nodeBounds[n.id] = { x = x, y = y, w = 272, h = 84 }
-	end
-
-	-- Section 2: Z1 System Delta River (4 deterministic columns by lane 0..3)
-	local z1Top = 190 + math.max(0, math.ceil(#z0 / 4) - 1) * 108
-	add({ type = "text", x = 36, y = z1Top, text = "02   System Delta Topology & Executable Fences (Z1)", font_size = 20, color = "#14243b", bold = true })
-	local laneRowIdx = { [0] = 0, [1] = 0, [2] = 0, [3] = 0 }
-	local maxZ1Rows = 1
-	for _, n in ipairs(z1) do
-		local ln = math.clamp(tonumber(n.lane) or 0, 0, 3)
-		local r = laneRowIdx[ln]
-		laneRowIdx[ln] = r + 1
-		maxZ1Rows = math.max(maxZ1Rows, r + 1)
-		local st = styleOf(n.state)
-		local isFenced = (n.fencePolicy == "read_only_fence" or n.fencePolicy == "forbidden")
-		local x = 36 + ln * 305
-		local y = z1Top + 46 + r * 116
-		local focus = (n.id == graph.selectedNodeId)
-		add({
-			type = "rect", ref = "n_" .. n.id, x = x, y = y, w = 248, h = 92,
-			text = `{n.code or "S"} · {isFenced and "FENCE" or (n.badgeText or st.label)}\n{roleTitle(n, role)}`,
-			font_size = 13.5, bold = focus,
-			color = n.state == "drift_blocked" and "#b43047" or (isFenced and "#975208" or st.color),
-			fill = n.state == "drift_blocked" and "#fdecef" or (isFenced and "#fff2da" or st.fill),
-			dash = st.dash, width = (focus or n.state == "drift_blocked") and 3 or 1.5,
-		})
-		nodeBounds[n.id] = { x = x, y = y, w = 248, h = 92 }
-	end
-
-	-- Section 3: Z2 Lifecycle Gates & Unit DAG (4 deterministic columns by lane 0..3)
-	local z2Top = z1Top + 72 + maxZ1Rows * 116
-	add({ type = "text", x = 36, y = z2Top, text = "03   Lifecycle Gates & Autonomous Unit DAG (Z2)", font_size = 20, color = "#14243b", bold = true })
-	local z2LaneRow = { [0] = 0, [1] = 0, [2] = 0, [3] = 0 }
-	local maxZ2Rows = 1
-	for _, n in ipairs(z2) do
-		local ln = math.clamp(tonumber(n.lane) or 0, 0, 3)
-		local r = z2LaneRow[ln]
-		z2LaneRow[ln] = r + 1
-		maxZ2Rows = math.max(maxZ2Rows, r + 1)
-		local st = styleOf(n.state)
-		local x = 36 + ln * 305
-		local y = z2Top + 46 + r * 112
-		local focus = (n.id == graph.selectedNodeId)
-		add({
-			type = "rect", ref = "n_" .. n.id, x = x, y = y, w = 248, h = 86,
-			text = `{n.code or "U"} · {n.badgeText or st.label}\n{roleTitle(n, role)}`,
-			font_size = 13.5, bold = focus, color = st.color, fill = st.fill, dash = st.dash, width = focus and 3 or 1.5,
-		})
-		nodeBounds[n.id] = { x = x, y = y, w = 248, h = 86 }
-	end
-
-	-- Attached edges (from_shape -> to_shape)
-	for _, e in ipairs(graph.topology.edges or {}) do
-		if nodeBounds[e.fromId] and nodeBounds[e.toId] then
-			local breach = (e.driftState == "boundary_breach")
+	-- Optional Section 2: Real Unit Dependency DAG (only when `unit-of-work*.md` exist)
+	if s.units and #s.units > 0 then
+		local uTop = maxH + 30
+		add({ type = "text", x = 36, y = uTop, font_size = 18, bold = true, color = "#14243b", text = "Units & Dependencies" })
+		for i, unit in ipairs(s.units) do
+			local ux = 36 + ((i - 1) % 4) * 268
+			local uy = uTop + 36 + math.floor((i - 1) / 4) * 108
 			add({
-				type = "arrow", ref = "e_" .. e.id,
-				from_shape = "n_" .. e.fromId, to_shape = "n_" .. e.toId,
-				color = breach and "#b43047" or (e.zeroDataBarrier and "#975208" or "#165ad9"),
-				dash = e.zeroDataBarrier and "dashed" or nil,
-				width = breach and 2.5 or 1.5,
-				route = "straight",
+				type = "rect", ref = "u_" .. unit.id, x = ux, y = uy, w = 236, h = 80,
+				text = unit.id .. " · " .. unit.title .. (unit.owner and ("\nLease: " .. unit.owner) or ""),
+				font_size = 13, color = "#165ad9", fill = "#edf4ff", width = 1.5,
 			})
+			maxH = math.max(maxH, uy + 110)
 		end
-	end
-
-	local totalH = z2Top + 96 + maxZ2Rows * 112
-	table.insert(edits, { op = "show", x = -20, y = -20, w = 1320, h = totalH })
-	return edits, nodeBounds
-end
-
-local function applyIncrementalWhiteboard(cx, graph, focusNodeId: string?)
-	if not whiteboardAlive(cx) then return end
-	local sig = structureSignature(graph)
-	if sig ~= wbStructureKey then
-		-- Clear and redraw once when graph structure changed
-		local existing = cx.whiteboard:read(wbPane)
-		local delIds = {}
-		for _, sh in ipairs(existing.shapes or {}) do table.insert(delIds, sh.id) end
-		if #delIds > 0 then
-			pcall(function() cx.whiteboard:edit(wbPane, { { op = "delete", ids = delIds } }) end)
-		end
-		local edits = buildFullDiagram(graph)
-		local ok, res = pcall(function() return cx.whiteboard:edit(wbPane, edits) end)
-		if ok and res and res.refs then
-			wbStructureKey = sig
-			wbNodeToShape, wbShapeToNode, wbEdgeToShape = {}, {}, {}
-			for ref, shapeId in pairs(res.refs) do
-				local nid = string.match(ref, "^n_(.+)$")
-				local eid = string.match(ref, "^e_(.+)$")
-				if nid then
-					wbNodeToShape[nid] = shapeId
-					wbShapeToNode[shapeId] = nid
-				elseif eid then
-					wbEdgeToShape[eid] = shapeId
-				end
+		for _, unit in ipairs(s.units) do
+			for _, dep in ipairs(unit.dependsOn or {}) do
+				add({ type = "arrow", from_shape = "u_" .. dep, to_shape = "u_" .. unit.id, color = "#165ad9", width = 1.5, route = "straight" })
 			end
 		end
-		return
 	end
 
-	-- Incremental style update + camera pan using existing bijective shape IDs (< 1 ms!)
-	local incEdits = {}
-	local targetId = focusNodeId or graph.selectedNodeId
-	for _, n in ipairs(graph.topology.nodes or {}) do
-		local sid = wbNodeToShape[n.id]
-		if sid then
-			local st = styleOf(n.state)
-			local isFocus = (n.id == targetId)
-			local isDrift = (n.state == "drift_blocked")
-			local isFenced = (n.fencePolicy == "read_only_fence" or n.fencePolicy == "forbidden")
-			table.insert(incEdits, {
-				op = "style", id = sid,
-				color = isDrift and "#b43047" or (isFenced and "#975208" or st.color),
-				fill = isDrift and "#fdecef" or (isFenced and "#fff2da" or st.fill),
-				width = (isFocus or isDrift) and 3 or 1.5,
-			})
-		end
-	end
-	for _, e in ipairs(graph.topology.edges or {}) do
-		local sid = wbEdgeToShape[e.id]
-		if sid then
-			local breach = (e.driftState == "boundary_breach")
-			table.insert(incEdits, {
-				op = "style", id = sid,
-				color = breach and "#b43047" or (e.zeroDataBarrier and "#975208" or "#165ad9"),
-				width = breach and 2.5 or 1.5,
-			})
-		end
-	end
-	if targetId and wbNodeToShape[targetId] then
-		local stRead = cx.whiteboard:read(wbPane, { ids = { wbNodeToShape[targetId] } })
-		if stRead and stRead.shapes and stRead.shapes[1] then
-			local sh = stRead.shapes[1]
-			table.insert(incEdits, { op = "show", x = sh.x - 240, y = sh.y - 140, w = sh.w + 480, h = sh.h + 280 })
-		end
-	end
-	if #incEdits > 0 then
-		pcall(function() cx.whiteboard:edit(wbPane, incEdits) end)
-	end
-end
-
-local function syncWhiteboard(cx, openIfMissing: boolean, focusNodeId: string?)
-	local graph = tern.kv.get("aidlc_graph")
-	if not graph or not graph.topology then
-		if openIfMissing then cx:toast("info", "Open Topology Atlas first") end
-		return
-	end
-	if whiteboardAlive(cx) then
-		applyIncrementalWhiteboard(cx, graph, focusNodeId)
-		return
-	end
-	if not openIfMissing then return end
+	table.insert(edits, { op = "show", x = -20, y = -20, w = math.max(920, colX + 40), h = maxH + 40 })
 	cx.whiteboard:open({ how = "tab", focus = true }):next(function(pane, err, wcx)
-		if not wcx or not pane then
-			if wcx then wcx:toast("error", "Whiteboard unavailable", tostring(err)) end
-			return
-		end
-		wbPane = pane
-		wbStructureKey = ""
-		local latest = tern.kv.get("aidlc_graph") or graph
-		applyIncrementalWhiteboard(wcx, latest, focusNodeId)
+		if not wcx then return end
+		if not pane then wcx:toast("error", "Whiteboard unavailable", err) return end
+		local ok, res = pcall(function() return wcx.whiteboard:edit(pane, edits) end)
+		if not ok then wcx:toast("error", "Whiteboard edit failed", tostring(res)) end
 	end)
 end
 
-local function pullWhiteboardSelection(cx)
-	if not whiteboardAlive(cx) then
-		cx:toast("info", "No synced whiteboard open")
-		return
-	end
-	local state = cx.whiteboard:read(wbPane)
-	local sel = state and state.selection and state.selection[1]
-	if not sel or not wbShapeToNode[sel] then
-		cx:toast("info", "Select a mapped node on the whiteboard first")
-		return
-	end
-	local nodeId = wbShapeToNode[sel]
-	local atlasPane = findPluginPane(cx, "atlas") or openBlock(cx, "atlas", nodeId)
-	if atlasPane then
-		cx.session:event(atlasPane, { ev = "action", act = "win_select", value = nodeId })
-		cx.layout:focus(atlasPane)
-	end
+-- Palette commands
+local function command(id: string, title: string, run)
+	tern.command({ id = id, title = "AI-DLC: " .. title, group = "AI-DLC", run = run })
 end
+command("open-run", "Open Run Control", function(cx) openRunBlock(cx) end)
+command("start-run", "Start New Run (Pick Scope)", startRunPicker)
+command("commands", "Stand-Alone & Utility Commands", commandsPicker)
+command("bind-pane", "Bind Target Agent Pane", bindPanePicker)
+command("draw-whiteboard", "Draw Run & Unit Map on Whiteboard", drawWhiteboard)
+command("configure", "Configure Root Dir & Command Prefix", configurePicker)
 
--- Mechanical Drift Verification via real cx.git:status + cx.git:diff
-local function collectGitPaths(status): { string }
-	local out, seen = {}, {}
-	local function take(list)
-		if type(list) ~= "table" then return end
-		for _, f in ipairs(list) do
-			if type(f) == "table" and type(f.path) == "string" and not seen[f.path] then
-				seen[f.path] = true
-				table.insert(out, f.path)
-			end
-		end
-	end
-	take(status.staged)
-	take(status.unstaged)
-	take(status.conflicts)
-	return out
-end
-
-local function runMechanicalDriftCheck(cx, unitId: string?, worktreePath: string?, agentPane: number?, onDone: ((any) -> ())?)
-	local st = tern.kv.get("aidlc_state")
-	if not st or not st.unitEnvelopes then
-		if onDone then onDone({ clean = true, reason = "No unit envelopes loaded" }) end
-		return
-	end
-	local target = unitId and st.unitEnvelopes[unitId] or nil
-	if not target then
-		for _, u in pairs(st.unitEnvelopes) do target = u break end
-	end
-	if not target or not target.envelope then
-		if onDone then onDone({ clean = true, reason = "No compiled envelope" }) end
-		return
-	end
-	local repoDir = worktreePath or target.worktreePath
-	if not repoDir or repoDir == "" then
-		if onDone then onDone({ clean = true, reason = "No local git worktree bound" }) end
-		return
-	end
-
-	cx.git:status(repoDir):next(function(gitStatus, err, gcx)
-		if err or not gcx then
-			if onDone then onDone({ clean = true, error = tostring(err) }) end
-			return
-		end
-		local paths = collectGitPaths(gitStatus)
-		local res = Matcher.evaluatePaths(paths, target.envelope, function(relPath)
-			local abs = repoDir .. "/" .. relPath
-			if not tern.fs.exists(abs) then return nil end
-			local ok, bytes = pcall(tern.fs.read, abs, 262144)
-			return ok and tern.sha256(bytes) or nil
-		end)
-		if res.clean then
-			if onDone then onDone({ clean = true, checked = res.checkedCount, ignored = res.ignoredCount }) end
-			return
-		end
-		-- Immediate mechanical interrupt on offending autonomous agent!
-		if agentPane then
-			pcall(function() gcx.agents:interrupt(agentPane) end)
-		end
-		local firstBreach = res.breaches[1]
-		gcx.git:diff(repoDir, { path = firstBreach.path }):next(function(diffText, _, dcx)
-			driftSeq += 1
-			local pkt = {
-				seq = driftSeq,
-				unitId = target.id,
-				agentPane = agentPane,
-				clean = false,
-				breaches = res.breaches,
-				diffText = type(diffText) == "string" and diffText or "",
-			}
-			tern.kv.set("aidlc_win_drift", pkt)
-			if dcx then
-				local atlasPane = findPluginPane(dcx, "atlas")
-				if atlasPane then
-					dcx.session:event(atlasPane, { ev = "action", act = "win_drift", value = tostring(driftSeq) })
-				end
-				syncWhiteboard(dcx, false)
-				dcx:toast("error", "Mechanical Drift Pause", firstBreach.path .. " violated " .. firstBreach.matchedRule)
-			end
-			if onDone then onDone(pkt) end
-		end)
-	end)
-end
-
--- Event-driven zero-polling drift guard whenever a tracked autonomous agent finishes a turn!
-tern.on("agent_finished", function(ev, cx)
-	local tracked = trackedAgents[ev.pane]
-	if not tracked then return end
-	runMechanicalDriftCheck(cx, tracked.unitId, tracked.worktreePath, ev.pane)
-end)
-
-tern.on("agent_state", function(ev, cx)
-	local tracked = trackedAgents[ev.pane]
-	if not tracked then return end
-	tern.kv.set("aidlc_win_agent", { unitId = tracked.unitId, pane = ev.pane, state = ev.new })
-	local atlasPane = findPluginPane(cx, "atlas")
-	if atlasPane then
-		cx.session:event(atlasPane, { ev = "action", act = "win_agent", value = tostring(ev.pane) })
-	end
-end)
-
--- Route custom tern-aidlc-ui:// actions from host.luau
+-- Internal plugin link router
 tern.route.link(function(link, cx)
 	if string.sub(link.url, 1, #scheme) ~= scheme then return nil end
 	local rest = string.sub(link.url, #scheme + 1)
-
-	if rest == "open/atlas" then
-		openBlock(cx, "atlas")
-	elseif rest == "open/workbench" then
-		openBlock(cx, "workbench")
-	elseif rest == "whiteboard/sync" then
-		syncWhiteboard(cx, true)
-	elseif rest == "whiteboard/pull" then
-		pullWhiteboardSelection(cx)
-	elseif string.sub(rest, 1, 17) == "whiteboard/focus/" then
-		syncWhiteboard(cx, false, string.sub(rest, 18))
-	elseif rest == "drift/check" then
-		runMechanicalDriftCheck(cx, nil, nil, nil, function(res)
-			if res.clean then
-				cx:toast("success", "Mechanical Drift Check Clean", `{res.checked or 0} paths verified inside envelope`)
-			end
+	if rest == "open" then
+		openRunBlock(cx)
+	elseif rest == "send" then
+		local p = tern.kv.get("aidlc_pending_send")
+		if type(p) == "table" and type(p.text) == "string" and p.text ~= "" then
+			dispatchToPane(cx, p.text, p.label, p.workspace)
+		end
+	elseif rest == "open-file" then
+		local p = tern.kv.get("aidlc_pending_open")
+		if type(p) == "table" and type(p.path) == "string" then
+			pcall(function() cx.docs:open(p.path, { how = "beside" }) end)
+		end
+	elseif rest == "bind-pane" then
+		bindPanePicker(cx)
+	elseif rest == "pick-intent" then
+		intentPicker(cx)
+	elseif rest == "start-run" then
+		startRunPicker(cx)
+	elseif rest == "commands" then
+		commandsPicker(cx)
+	elseif rest == "configure" then
+		configurePicker(cx)
+	elseif rest == "board" then
+		drawWhiteboard(cx)
+	elseif rest == "prompt-redirect" then
+		local s = summary()
+		cx:prompt({ placeholder = "Plain-English redirect or reply to send to agent...", action = "Send" }):next(function(val, _, pcx)
+			if not pcx or not val or val == "" then return end
+			dispatchToPane(pcx, val, "Redirect", s and s.workspace or nil)
 		end)
-	elseif rest == "drift/revert" then
-		local req = tern.kv.get("aidlc_revert_req")
-		local st = tern.kv.get("aidlc_state")
-		local repoDir = nil
-		if st and st.unitEnvelopes then
-			for _, u in pairs(st.unitEnvelopes) do
-				if u.worktreePath then repoDir = u.worktreePath break end
-			end
-		end
-		if req and req.path and repoDir then
-			tern.process.run({ "git", "checkout", "--", req.path }, { cwd = repoDir }, function(res, rcx)
-				if rcx and res.status == 0 then
-					rcx:toast("success", "Reverted illegal edit", req.path)
-				end
-			end)
-		end
-	elseif string.sub(rest, 1, 14) == "doc/open?path=" then
-		local docPath = string.sub(rest, 15)
-		pcall(function() cx.docs:open(docPath, { how = "beside" }) end)
-	elseif string.sub(rest, 1, 14) == "git/open?path=" then
-		local repoPath = string.sub(rest, 15)
-		cx.git:open(repoPath, { how = "beside" })
-	elseif string.sub(rest, 1, 13) == "agent/launch/" then
-		local unitId = string.sub(rest, 14)
-		local st = tern.kv.get("aidlc_state")
-		local unit = st and st.unitEnvelopes and st.unitEnvelopes[unitId]
-		if unit and unit.worktreePath then
-			local allowed = table.concat(unit.envelope.allowedPaths or {}, ", ")
-			local forbidden = table.concat(unit.envelope.forbiddenPaths or {}, ", ")
-			local prompt = `Execute locked Unit {unit.code or unit.id} (intent:{tostring(st.intentHash or "draft")} topo:{tostring(st.topologyHash or "draft")}). Allowed paths: [{allowed}]. Forbidden read-only fences: [{forbidden}]. Stop and emit a structured escalation instead of crossing any fence.`
-			local ok, pane = pcall(function()
-				return cx.agents:start({ prompt = prompt, cwd = unit.worktreePath, how = "split" })
-			end)
-			if ok and pane then
-				trackedAgents[pane] = { unitId = unitId, worktreePath = unit.worktreePath }
-				tern.kv.set("aidlc_win_agent", { unitId = unitId, pane = pane, state = "working" })
-				local atlasPane = findPluginPane(cx, "atlas")
-				if atlasPane then
-					cx.session:event(atlasPane, { ev = "action", act = "win_agent", value = tostring(pane) })
-				end
-			else
-				cx:copy(prompt)
-				cx:toast("info", "Agent prompt copied", unit.code or unit.id)
-			end
-		end
-	elseif rest == "prompt/other" then
-		local meta = tern.kv.get("aidlc_pending_other")
-		if meta then
-			cx:prompt({ placeholder = "Enter custom decision answer...", action = "Submit Answer" }):next(function(val, _, pcx)
+	elseif rest == "prompt-other" then
+		local p = tern.kv.get("aidlc_pending_other")
+		if type(p) == "table" and type(p.spec) == "string" then
+			cx:prompt({ placeholder = "Enter custom answer for Other...", action = "Save [Answer]:" }):next(function(val, _, pcx)
 				if not pcx or not val or val == "" then return end
-				tern.kv.set("aidlc_win_other", { nodeId = meta.nodeId, sectionId = meta.sectionId, text = val })
-				local targetPane = findPluginPane(pcx, "workbench") or findPluginPane(pcx, "atlas")
-				if targetPane then
-					pcx.session:event(targetPane, { ev = "action", act = "win_other", value = "1" })
+				local runPane = p.pane or findRunPane(pcx)
+				if runPane then
+					pcx.session:event(runPane, { ev = "action", act = "win_patch_other", value = p.spec .. "|" .. val })
 				end
 			end)
+		end
+	else
+		local scopeId = string.match(rest, "^start%-scope/([%w_-]+)$")
+		if scopeId then
+			startScopePrompt(cx, scopeId)
 		end
 	end
 	return { handled = true }
 end)
 
--- Palette Commands
-local function cmd(id: string, title: string, run)
-	tern.command({ id = id, title = "AI-DLC: " .. title, group = "AI-DLC", run = run })
-end
-
-cmd("open-atlas", "Open Topology Atlas", function(cx) openBlock(cx, "atlas") end)
-cmd("open-workbench", "Open Decision Workbench", function(cx) openBlock(cx, "workbench") end)
-cmd("sync-whiteboard", "Sync Spatial Whiteboard", function(cx) syncWhiteboard(cx, true) end)
-cmd("pull-whiteboard", "Inspect Whiteboard Selection", function(cx) pullWhiteboardSelection(cx) end)
-cmd("check-drift", "Run Mechanical Drift Check", function(cx)
-	runMechanicalDriftCheck(cx, nil, nil, nil, function(res)
-		if res.clean then
-			cx:toast("success", "Mechanical Drift Check Clean", `{res.checked or 0} paths verified`)
-		end
-	end)
+-- Event-driven refresh after agent turns or CLI commands complete
+tern.on("agent_finished", function(_, cx)
+	notifyRefresh(cx)
 end)
 
--- Carly Context & Exports
+tern.on("command_finished", function(_, cx)
+	notifyRefresh(cx)
+end)
+
+-- Carly context & status export
 tern.carly.context(function()
-	local s = tern.kv.get("aidlc_state")
-	if not s or not s.ok then return nil end
-	return `AI-DLC ({s.engineDisplayName}): regime={s.regime}, role={s.role}, locked={tostring(s.locked)}, intentSha={tostring(s.intentHash or "none")}, drifts={s.driftCount}.`
+	local s = summary()
+	if not s or not s.ok or not s.activeIntentId then return nil end
+	local dText = s.directiveKind and (" · directive=" .. s.directiveKind) or ""
+	return "AI-DLC (" .. tostring(s.rootDir) .. ") · intent=" .. tostring(s.activeIntentId)
+		.. " · scope=" .. tostring(s.scope)
+		.. " · stage=" .. tostring(s.currentStage)
+		.. " · status=" .. tostring(s.workflowStatus) .. dText
 end)
 
 tern.carly.export("aidlc_status", {
 	sig = "aidlc_status() -> any",
-	doc = "Returns active AI-DLC regime, lock hashes, selected node, and drift count.",
+	doc = "Current AI-DLC 1.0.55 run state (scope, phase, stage, directive, intents, units).",
 }, function(_, call)
-	call:reply(tern.kv.get("aidlc_state") or { ok = false })
-end)
-
-tern.carly.export("aidlc_drift_check", {
-	sig = "aidlc_drift_check() -> any",
-	doc = "Runs a real mechanical git envelope drift check against the locked topology fences.",
-}, function(cx, call)
-	runMechanicalDriftCheck(cx, nil, nil, nil, function(res)
-		call:reply(res)
-	end)
-	return call:wait(15000)
+	call:reply(summary() or { ok = false })
 end)
