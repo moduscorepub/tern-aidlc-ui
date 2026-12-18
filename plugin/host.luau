@@ -39,7 +39,10 @@ local shared = {
 	selectedStage = nil :: string?,
 	selectedArtifact = nil :: string?,
 	selectedQuestionFile = nil :: string?,
-	tab = "run", -- "run" | "map"
+	tab = "run", -- "run" | "map" | "team"
+	teamFilter = "all", -- "all" | "needs_action" | "local"
+	showTeamArchive = false,
+	confirmDirtyTakeId = nil :: string?,
 	showSkipped = false,
 	showAudit = false,
 }
@@ -139,6 +142,13 @@ local function publishSummary(snap)
 		stages = snap.stages,
 		phases = snap.phases,
 		units = snap.units,
+		teamSummary = snap.teamWorkspace and {
+			foundPortableIntents = snap.teamWorkspace.foundPortableIntents == true,
+			activeIntentCount = snap.teamWorkspace.activeIntentCount or 0,
+			needsDecisionCount = snap.teamWorkspace.buckets and snap.teamWorkspace.buckets.needs_decision and #snap.teamWorkspace.buckets.needs_decision or 0,
+			handoffCount = snap.teamWorkspace.buckets and snap.teamWorkspace.buckets.ready_for_handoff and #snap.teamWorkspace.buckets.ready_for_handoff or 0,
+			localDraftCount = snap.teamWorkspace.localDraftIds and #snap.teamWorkspace.localDraftIds or 0,
+		} or nil,
 		runtimeGraph = snap.runtimeGraph,
 	})
 end
@@ -296,10 +306,13 @@ local function renderHeader(snap)
 		btn("Config", "configure", "link"),
 	}
 
+	local twCount = (snap.teamWorkspace and snap.teamWorkspace.activeIntentCount) or 0
+	local teamTabLabel = twCount > 0 and ("Team (" .. tostring(twCount) .. ")") or "Team Workspace"
 	local nav = box("between nav", {
 		box("row", {
 			btn("Run", "tab=run", "tab" .. (shared.tab == "run" and " active" or "")),
 			btn("Map & Units", "tab=map", "tab" .. (shared.tab == "map" and " active" or "")),
+			btn(teamTabLabel, "tab=team", "tab" .. (shared.tab == "team" and " active" or "")),
 		}),
 		box("row", {
 			btn(shared.showAudit and "Hide Audit" or ("Audit (" .. tostring(#snap.auditEvents) .. ")"), "toggle_audit", "soft"),
@@ -680,16 +693,12 @@ local function renderStageDetail(snap, stage)
 	end
 	push(headerMeta, box("row wrap controls", actions))
 
-	local cards = {
-		renderDirectiveBanner(snap),
-		box("sheet hero", headerMeta),
-		renderQuestionsCard(snap, stage),
-		renderSensorsCard(stage),
-		renderArtifactsCard(stage),
-	}
-
 	local clean = {}
-	for _, c in ipairs(cards) do push(clean, c) end
+	push(clean, renderDirectiveBanner(snap))
+	push(clean, box("sheet hero", headerMeta))
+	push(clean, renderQuestionsCard(snap, stage))
+	push(clean, renderSensorsCard(stage))
+	push(clean, renderArtifactsCard(stage))
 	return box("lead", clean)
 end
 
@@ -741,16 +750,13 @@ local function renderMapTab(snap)
 		for _, unit in ipairs(snap.units) do
 			local deps = #unit.dependsOn > 0 and ("Depends on: " .. table.concat(unit.dependsOn, ", ")) or "Root unit (no upstream deps)"
 			local stories = #unit.stories > 0 and ("Stories: " .. table.concat(unit.stories, ", ")) or nil
-			push(unitCards, box("unit-card", {
-				box("between", {
-					text("small-title", unit.id .. " · " .. unit.title),
-					unit.kind and tag(unit.kind, "blue") or nil,
-				}),
-				text("stamp", deps),
-				stories and text("sub", stories) or nil,
-				unit.owner and text("sub", "Lease / owner: " .. unit.owner) or nil,
-				btn("Claim unit (" .. cli .. " team take --unit " .. unit.id .. ")", "claim_unit=" .. unit.id, "soft"),
-			}))
+			local uHead = { text("small-title", unit.id .. " · " .. unit.title) }
+			if unit.kind then push(uHead, tag(unit.kind, "blue")) end
+			local uBody = { box("between", uHead), text("stamp", deps) }
+			if stories then push(uBody, text("sub", stories)) end
+			if unit.owner then push(uBody, text("sub", "Lease / owner: " .. unit.owner)) end
+			push(uBody, btn("Claim unit (" .. cli .. " team take --unit " .. unit.id .. ")", "claim_unit=" .. unit.id, "soft"))
+			push(unitCards, box("unit-card", uBody))
 		end
 		push(sections, box("sheet detail", {
 			box("between", {
@@ -824,7 +830,13 @@ local function renderAuditDrawer(snap)
 		push(evRows, text("sub", "No audit events recorded yet."))
 	end
 
-	return box("sheet detail", {
+	local healthTags = {
+		tag("Stop hook holds: " .. tostring(snap.stopHookBlocks), snap.stopHookBlocks > 0 and "amber" or "quiet"),
+	}
+	if snap.humanTurnTs then push(healthTags, tag("human-turn: " .. snap.humanTurnTs, "quiet")) end
+	if snap.engineTouchTs then push(healthTags, tag("engine-touch: " .. snap.engineTouchTs, "quiet")) end
+
+	local drawerRows = {
 		box("between", {
 			text("section", "Audit Log & Engine Health"),
 			box("row", {
@@ -832,14 +844,231 @@ local function renderAuditDrawer(snap)
 				btn(cli .. " --doctor", "cmd_doctor", "soft"),
 			}),
 		}),
-		box("row wrap", {
-			tag("Stop hook holds: " .. tostring(snap.stopHookBlocks), snap.stopHookBlocks > 0 and "amber" or "quiet"),
-			snap.humanTurnTs and tag("human-turn: " .. snap.humanTurnTs, "quiet") or nil,
-			snap.engineTouchTs and tag("engine-touch: " .. snap.engineTouchTs, "quiet") or nil,
+		box("row wrap", healthTags),
+	}
+	if #hooks > 0 then push(drawerRows, box("row wrap", hooks)) end
+	push(drawerRows, box("flow compact", evRows))
+	return box("sheet detail", drawerRows)
+end
+
+local function findPortableIntent(tw, intentId: string?)
+	if not tw or not intentId then return nil end
+	for _, it in ipairs(tw.intents or {}) do
+		if it.id == intentId then return it end
+	end
+	return nil
+end
+
+local function renderPortableIntentCard(snap, card)
+	local cli = snap.config.cliBin
+	local isSelected = (snap.activeIntentId == card.id)
+	local cls = "team-card"
+		.. (isSelected and " selected" or "")
+		.. ((card.unresolvedConflictCount or 0) > 0 and " conflict" or (card.dirtyCodeWarning and " dirty" or ""))
+
+	local badges = {
+		tag(tostring(card.phase) .. " · " .. tostring(card.stage), card.phase == "construction" and "blue" or "purple"),
+		tag(tostring(card.scope or "feature"), "quiet"),
+	}
+	if card.visibility == "local" then
+		table.insert(badges, tag("Local Draft", "quiet"))
+	end
+	if (card.unresolvedConflictCount or 0) > 0 then
+		table.insert(badges, tag(tostring(card.unresolvedConflictCount) .. " conflict", "red"))
+	end
+	if card.dirtyCodeWarning then
+		table.insert(badges, tag("Uncommitted Local Code", "amber"))
+	end
+	if card.ownershipMode == "per_unit" then
+		table.insert(badges, tag("Per-Unit", "teal"))
+	elseif card.owner then
+		table.insert(badges, tag(card.owner, "quiet"))
+	else
+		table.insert(badges, tag("Unassigned", "blue"))
+	end
+
+	local bodyKids = {
+		box("between wrap", {
+			text("small-title", card.title .. " (" .. card.id .. ")"),
+			box("row wrap", badges),
 		}),
-		#hooks > 0 and box("row wrap", hooks) or nil,
-		box("flow compact", evRows),
-	})
+	}
+
+	local metaParts = {}
+	table.insert(metaParts, "epoch " .. tostring(card.epoch or 0))
+	if card.repos and #card.repos > 0 then
+		table.insert(metaParts, "repos: " .. table.concat(card.repos, ", "))
+	end
+	if (card.openQuestionCount or 0) > 0 then
+		table.insert(metaParts, tostring(card.openQuestionCount) .. " open questions")
+	end
+	if card.branch then
+		table.insert(metaParts, card.branch)
+	end
+	table.insert(bodyKids, text("sub", table.concat(metaParts, " · ")))
+
+	if card.gates and #card.gates > 0 then
+		local gRow = {}
+		for _, g in ipairs(card.gates) do
+			local gTone = g.status == "approved" and "green" or ((g.status == "stale" or g.status == "rejected") and "red" or "amber")
+			local gTxt = "Gate " .. g.gateId .. ": " .. g.status .. (g.approvedBy and (" (" .. g.approvedBy .. ")") or "")
+			table.insert(gRow, tag(gTxt, gTone))
+		end
+		table.insert(bodyKids, box("row wrap", gRow))
+	end
+
+	if card.units and #card.units > 0 then
+		local uRow = {}
+		for _, u in ipairs(card.units) do
+			local unclaimed = (u.status == "unclaimed" or u.status == "handed_off" or not u.owner)
+			local uCls = "unit-chip" .. (unclaimed and " unclaimed" or "") .. (u.dirtyLocalChanges and " dirty-unit" or "")
+			local who = u.owner or (u.status == "handed_off" and "HANDED OFF" or "UNCLAIMED")
+			local dirtyTxt = u.dirtyLocalChanges and (" · dirty:" .. tostring(u.dirtyFileCount or 1)) or ""
+			table.insert(uRow, text(uCls, u.unitId .. " · " .. who .. dirtyTxt))
+		end
+		table.insert(bodyKids, box("row wrap", uRow))
+	end
+
+	if card.conflictBranches and #card.conflictBranches > 0 then
+		table.insert(bodyKids, box("banner red", {
+			text("sub", "Unresolved conflict side-branch: " .. table.concat(card.conflictBranches, ", ")),
+		}))
+	end
+
+	if shared.confirmDirtyTakeId == card.id then
+		table.insert(bodyKids, box("banner amber", {
+			text("sub", "Previous owner flagged uncommitted local code. Confirm takeover from last synced checkpoint?"),
+			box("row wrap", {
+				btn("Confirm Take Over", "team_take_confirm=" .. card.id, "cta"),
+				btn("Cancel", "team_cancel_confirm", "soft"),
+			}),
+		}))
+	end
+
+	local actRow = {}
+	if card.visibility == "local" then
+		table.insert(actRow, btn("Publish to Team (" .. cli .. " team publish)", "team_publish=" .. card.id, "cta"))
+	elseif card.lifecycleStatus ~= "archived" and card.lifecycleStatus ~= "completed" then
+		if card.ownershipMode == "per_unit" and card.units then
+			for _, u in ipairs(card.units) do
+				if not u.owner or u.status == "unclaimed" or u.status == "handed_off" then
+					table.insert(actRow, btn("Claim " .. u.unitId, "team_claim_portable=" .. card.id .. "|" .. u.unitId, "cta"))
+				end
+			end
+		else
+			table.insert(actRow, btn("Take Over", "team_take=" .. card.id .. "|" .. (card.dirtyCodeWarning and "1" or "0"), "cta"))
+		end
+		table.insert(actRow, btn("Handoff", "team_handoff=" .. card.id, "soft"))
+		table.insert(actRow, btn("Fork", "team_fork=" .. card.id, "link"))
+		table.insert(actRow, btn("Archive", "team_archive=" .. card.id, "link"))
+	else
+		table.insert(actRow, btn("Fork as Precedent", "team_fork=" .. card.id, "soft"))
+	end
+	if card.handoffBriefPath then
+		table.insert(actRow, btn("Open HANDOFF.md", "open_path=" .. card.handoffBriefPath, "link"))
+	end
+	if card.draftPr and card.draftPr.url then
+		table.insert(actRow, btn("Copy Draft PR #" .. tostring(card.draftPr.number or ""), "copy_text=" .. card.draftPr.url, "link"))
+	end
+	table.insert(bodyKids, box("row wrap", actRow))
+
+	return box(cls, bodyKids)
+end
+
+local function renderTeamTab(snap, standalone: boolean)
+	local tw = snap.teamWorkspace
+	local cli = snap.config.cliBin
+	local activeCount = tw and tw.activeIntentCount or 0
+	local localCount = tw and tw.localDraftIds and #tw.localDraftIds or 0
+	local needsCount = tw and tw.buckets and tw.buckets.needs_decision and #tw.buckets.needs_decision or 0
+	local handoffCount = tw and tw.buckets and tw.buckets.ready_for_handoff and #tw.buckets.ready_for_handoff or 0
+
+	local topBtns = {
+		btn("Sync Team (" .. cli .. " team sync)", "team_sync", "soft"),
+		btn("Team Board", "cmd_team_board", "soft"),
+	}
+	if standalone then
+		table.insert(topBtns, btn("Open Run Control", "open_run_block", "cta"))
+	end
+
+	local filterRow = {
+		btn("All Team", "team_filter=all", "choice" .. (shared.teamFilter == "all" and " chosen" or "")),
+		btn("Needs Action (" .. tostring(needsCount + handoffCount) .. ")", "team_filter=needs_action", "choice" .. (shared.teamFilter == "needs_action" and " chosen" or "")),
+		btn("Local Drafts (" .. tostring(localCount) .. ")", "team_filter=local", "choice" .. (shared.teamFilter == "local" and " chosen" or "")),
+	}
+
+	local sections = {
+		box("sheet", {
+			box("between wrap", {
+				box("stack", {
+					text("eyebrow", "PORTABLE TEAM WORKSPACE · SQUAD ACTION QUEUE"),
+					text("section", tostring(activeCount) .. " active intents · " .. tostring(needsCount) .. " decisions · " .. tostring(handoffCount) .. " handoffs"),
+				}),
+				box("row wrap", topBtns),
+			}),
+			box("row wrap", filterRow),
+		}),
+	}
+
+	if not tw or not tw.foundPortableIntents then
+		table.insert(sections, box("sheet", {
+			text("section", "No portable team intents found on disk yet"),
+			text("sub", "Sync intents into <rootDir>/active/<id>/intent.json (via aidlcx-team-sync) or run " .. cli .. " team share to populate the Squad Action Queue."),
+		}))
+		return box("stack", sections)
+	end
+
+	if shared.teamFilter == "local" then
+		local lCards = {}
+		for _, id in ipairs(tw.localDraftIds or {}) do
+			local c = findPortableIntent(tw, id)
+			if c then table.insert(lCards, renderPortableIntentCard(snap, c)) end
+		end
+		table.insert(sections, box("sheet", {
+			text("section", "Local Scratch Drafts (" .. tostring(#lCards) .. ")"),
+			#lCards > 0 and box("team-bucket", lCards) or text("sub", "No local-only drafts under .local/drafts/."),
+		}))
+		return box("stack", sections)
+	end
+
+	local defs = {
+		{ id = "needs_decision", label = "Needs Decision / Gate", tone = "amber" },
+		{ id = "ready_for_handoff", label = "Ready for Handoff / Open Units", tone = "blue" },
+		{ id = "in_flight", label = "In Flight", tone = "green" },
+	}
+	for _, bdef in ipairs(defs) do
+		if shared.teamFilter ~= "needs_action" or bdef.id ~= "in_flight" then
+			local ids = (tw.buckets and tw.buckets[bdef.id]) or {}
+			local cards = {}
+			for _, id in ipairs(ids) do
+				local c = findPortableIntent(tw, id)
+				if c then table.insert(cards, renderPortableIntentCard(snap, c)) end
+			end
+			table.insert(sections, box("sheet", {
+				box("between", { text("section", bdef.label), tag(tostring(#cards), bdef.tone) }),
+				#cards > 0 and box("team-bucket", cards) or text("sub", "Nothing waiting in this bucket."),
+			}))
+		end
+	end
+
+	local archIds = (tw.buckets and tw.buckets.completed_archive) or {}
+	local archKids = {
+		box("between", {
+			text("section", "Completed Archive (" .. tostring(#archIds) .. ")"),
+			btn(shared.showTeamArchive and "Hide Archive" or "Show Archive", "team_toggle_archive", "link"),
+		}),
+	}
+	if shared.showTeamArchive then
+		local aCards = {}
+		for _, id in ipairs(archIds) do
+			local c = findPortableIntent(tw, id)
+			if c then table.insert(aCards, renderPortableIntentCard(snap, c)) end
+		end
+		table.insert(archKids, #aCards > 0 and box("team-bucket", aCards) or text("sub", "No archived portable intents yet."))
+	end
+	table.insert(sections, box("sheet", archKids))
+
+	return box("stack", sections)
 end
 
 local function view(state, cx)
@@ -854,7 +1083,11 @@ local function view(state, cx)
 	local children = {}
 	for _, h in ipairs(renderHeader(snap)) do push(children, h) end
 
-	if not snap.runPath then
+	if state and state.isTeamBlock then
+		push(children, renderTeamTab(snap, true))
+	elseif shared.tab == "team" then
+		push(children, renderTeamTab(snap, false))
+	elseif not snap.runPath then
 		push(children, renderScopeLauncher(snap))
 	elseif shared.tab == "map" then
 		push(children, renderMapTab(snap))
@@ -902,8 +1135,21 @@ local function event(state, ev, cx)
 			end
 		end
 		return
-	elseif act == "tab" and (val == "run" or val == "map") then
+	elseif act == "tab" and (val == "run" or val == "map" or val == "team") then
 		shared.tab = val
+	elseif act == "team_filter" and (val == "all" or val == "needs_action" or val == "local") then
+		shared.teamFilter = val
+	elseif act == "team_toggle_archive" then
+		shared.showTeamArchive = not shared.showTeamArchive
+	elseif act == "team_cancel_confirm" then
+		shared.confirmDirtyTakeId = nil
+	elseif act == "copy_text" and type(val) == "string" then
+		cx:copy(val)
+		cx:toast("info", "Copied", val)
+		return
+	elseif act == "open_run_block" then
+		cx:open(scheme .. "open")
+		return
 	elseif act == "toggle_skip" then
 		shared.showSkipped = not shared.showSkipped
 	elseif act == "toggle_audit" then
@@ -978,6 +1224,39 @@ local function event(state, ev, cx)
 	elseif act == "claim_unit" and cachedSnap and type(val) == "string" then
 		sendToPane(cx, cachedSnap.config.cliBin .. " team take --unit " .. val, "Claim " .. val)
 		return
+	elseif act == "team_sync" and cachedSnap then
+		sendToPane(cx, cachedSnap.config.cliBin .. " team sync", "Team sync")
+		return
+	elseif act == "team_take" and cachedSnap and type(val) == "string" then
+		local iid, dirty = string.match(val, "^([^|]+)|(.+)$")
+		if iid and dirty == "1" then
+			shared.confirmDirtyTakeId = iid
+		elseif iid then
+			sendToPane(cx, cachedSnap.config.cliBin .. " team take " .. iid, "Take " .. iid)
+			return
+		end
+	elseif act == "team_take_confirm" and cachedSnap and type(val) == "string" then
+		shared.confirmDirtyTakeId = nil
+		sendToPane(cx, cachedSnap.config.cliBin .. " team take " .. val, "Take " .. val)
+		return
+	elseif act == "team_claim_portable" and cachedSnap and type(val) == "string" then
+		local iid, uid = string.match(val, "^([^|]+)|(.+)$")
+		if iid and uid then
+			sendToPane(cx, cachedSnap.config.cliBin .. " team claim " .. iid .. " " .. uid, "Claim " .. uid)
+			return
+		end
+	elseif act == "team_handoff" and cachedSnap and type(val) == "string" then
+		cx:open(scheme .. "prompt-handoff/" .. val)
+		return
+	elseif act == "team_fork" and cachedSnap and type(val) == "string" then
+		cx:open(scheme .. "prompt-fork/" .. val)
+		return
+	elseif act == "team_publish" and cachedSnap and type(val) == "string" then
+		sendToPane(cx, cachedSnap.config.cliBin .. " team publish " .. val, "Publish " .. val)
+		return
+	elseif act == "team_archive" and cachedSnap and type(val) == "string" then
+		sendToPane(cx, cachedSnap.config.cliBin .. " team archive " .. val, "Archive " .. val)
+		return
 	elseif act == "start_scope" and type(val) == "string" then
 		cx:open(scheme .. "start-scope/" .. val)
 		return
@@ -1027,17 +1306,27 @@ tern.chrome.widget("aidlc-run", {
 		local tone = dKind == "present-gate" and "error"
 			or (waiting and "warn" or (s.workflowStatus == "Completed" and "ok" or "accent"))
 		local val = (s.execCount and s.execCount > 0) and (s.doneCount / s.execCount) or 0
+		local cardRows = {
+			{ label = "Space", text = tostring(s.activeSpace or "default") },
+			{ label = "Intent", text = tostring(s.activeIntentId or "none") },
+			{ label = "Scope", text = tostring(s.scope or "none") .. " · " .. tostring(s.workflowStatus or "Idle") },
+			{ label = "Directive", text = tostring(dKind or "none"), href = scheme .. "open" },
+		}
+		if type(s.teamSummary) == "table" and s.teamSummary.foundPortableIntents then
+			table.insert(cardRows, {
+				label = "Team Queue",
+				text = tostring(s.teamSummary.activeIntentCount) .. " active · "
+					.. tostring(s.teamSummary.needsDecisionCount) .. " decisions · "
+					.. tostring(s.teamSummary.handoffCount) .. " handoffs",
+				href = scheme .. "open-team",
+			})
+		end
 		return {
 			command = cmd,
 			text = label,
 			tone = tone,
 			value = math.clamp(val, 0, 1),
-			card = {
-				{ label = "Space", text = tostring(s.activeSpace or "default") },
-				{ label = "Intent", text = tostring(s.activeIntentId or "none") },
-				{ label = "Scope", text = tostring(s.scope or "none") .. " · " .. tostring(s.workflowStatus or "Idle") },
-				{ label = "Directive", text = tostring(dKind or "none"), href = scheme .. "open" },
-			},
+			card = cardRows,
 		}
 	end,
 })
@@ -1089,7 +1378,26 @@ tern.block.define("run", {
 		if args and type(args[1]) == "string" and args[1] ~= "" then
 			shared.intentOverride = args[1]
 		end
-		local state = {}
+		local state = { isTeamBlock = false }
+		mounted[cx.pane] = { state = state, cx = cx }
+		reload(true)
+		startPoller()
+		return state
+	end,
+	view = view,
+	event = event,
+})
+
+tern.block.define("team", {
+	font = "sans",
+	mode = "screen",
+	title = function()
+		local c = cachedSnap and cachedSnap.teamWorkspace and cachedSnap.teamWorkspace.activeIntentCount or 0
+		return c > 0 and ("AI-DLC · Team (" .. tostring(c) .. ")") or "AI-DLC · Team Workspace"
+	end,
+	init = function(cx)
+		if cx.cwd and cx.cwd ~= "" then cachedCwd = cx.cwd end
+		local state = { isTeamBlock = true }
 		mounted[cx.pane] = { state = state, cx = cx }
 		reload(true)
 		startPoller()

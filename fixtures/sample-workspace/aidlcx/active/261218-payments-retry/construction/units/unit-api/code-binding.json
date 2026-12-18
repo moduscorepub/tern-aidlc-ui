@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "unitId": "unit-api",
+  "owner": "alice@example.com",
+  "epoch": 1,
+  "capturedAtIso": "2026-12-18T10:05:00Z",
+  "repos": [
+    {
+      "name": "orders-api",
+      "baseCommit": "1111111111111111111111111111111111111111",
+      "branch": "feat/261218-payments-retry-api",
+      "wipRef": null,
+      "wipCommit": null,
+      "headCommit": "2222222222222222222222222222222222222222",
+      "dirtyLocalChanges": true,
+      "dirtyFileCount": 2
+    }
+  ]
+}

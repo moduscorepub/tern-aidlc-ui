@@ -1,15 +1,19 @@
 {
   "name": "tern-aidlc-ui",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
-  "description": "Lean, zero-invention Tern Luau Run Control plugin aligned 1:1 with the AI-DLC 1.0.55 runtime footprint",
+  "description": "Lean AI-DLC 1.0.55 Tern Luau Run Control plugin plus parallel Browser Dynamic UI Studio and encrypted /collab relay",
   "scripts": {
+    "studio": "bun run studio/server.ts",
+    "studio:lan": "bun run studio/server.ts --lan",
     "typecheck": "bunx tsc --noEmit",
     "audit:clean": "bun run tck/audit_clean.ts",
     "tck": "bun run tck/verify.ts",
+    "verify:studio": "bun run tck/verify_studio.ts",
+    "verify:team": "bun run tck/verify_team_workspace.ts",
     "verify:e2e": "python3 scripts/verify_tern_e2e.py",
-    "verify": "bun run typecheck && bun run audit:clean && bun run tck && bun run verify:e2e"
+    "verify": "bun run typecheck && bun run audit:clean && bun run tck && bun run verify:studio && bun run verify:team && bun run verify:e2e"
   },
   "devDependencies": {
     "@types/bun": "latest",

@@ -14,6 +14,12 @@ title = "AI-DLC · Run Control"
 icon = "sparkle"
 palette = true
 
+[[blocks]]
+id = "team"
+title = "AI-DLC · Team Workspace"
+icon = "sparkle"
+palette = true
+
 [[lenses]]
 id = "aidlc-cli"
-match = ["aidlc*"]
+match = ["aidlc*", "aidlcx*"]

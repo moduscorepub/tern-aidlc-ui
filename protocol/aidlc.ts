@@ -110,6 +110,77 @@ export interface AuditEvent {
   detail?: string;
 }
 
+export type TeamQueueBucket =
+  | "needs_decision"
+  | "ready_for_handoff"
+  | "in_flight"
+  | "completed_archive";
+
+export type TeamOwnershipMode = "intent_driver" | "per_unit";
+
+export interface TeamGateSummary {
+  gateId: string;
+  kind: "lightweight" | "formal_second_reviewer";
+  status: "open" | "approved" | "rejected" | "stale";
+  artifactDigestShort: string;
+  approvedBy: string | null;
+  prApprovalRef: string | null;
+}
+
+export interface TeamUnitSummary {
+  unitId: string;
+  title: string;
+  status: "unclaimed" | "claimed" | "handed_off" | "in_review" | "completed" | "blocked";
+  owner: string | null;
+  handoffTarget: string | null;
+  epoch: number;
+  stage: string;
+  repos: string[];
+  dirtyLocalChanges: boolean;
+  dirtyFileCount: number;
+  branch: string | null;
+  wipRef: string | null;
+}
+
+export interface TeamIntentCard {
+  uuid: string;
+  id: string;
+  title: string;
+  scope: string;
+  visibility: "team" | "local";
+  phase: string;
+  stage: string;
+  lifecycleStatus: "active" | "handed_off" | "completed" | "archived";
+  queueBucket: TeamQueueBucket;
+  ownershipMode: TeamOwnershipMode;
+  owner: string | null;
+  handoffTarget: string | null;
+  epoch: number;
+  repos: string[];
+  openQuestionCount: number;
+  unresolvedConflictCount: number;
+  conflictBranches: string[];
+  dirtyCodeWarning: boolean;
+  stale: boolean;
+  lastEventAtIso: string;
+  branch: string | null;
+  draftPr: { number: number; url: string; state: string } | null;
+  handoffBriefPath: string | null;
+  forkedFromId: string | null;
+  gates: TeamGateSummary[];
+  units: TeamUnitSummary[];
+}
+
+export interface TeamWorkspaceSnapshot {
+  foundPortableIntents: boolean;
+  syncConfigFound: boolean;
+  staleThresholdDays: number;
+  activeIntentCount: number;
+  buckets: Record<TeamQueueBucket, string[]>;
+  localDraftIds: string[];
+  intents: TeamIntentCard[];
+}
+
 export interface RunSnapshot {
   config: PluginConfig;
   foundRoot: boolean;
@@ -152,4 +223,5 @@ export interface RunSnapshot {
   deployLedgerCount: number;
   specSummaryText: string | null;
   verificationCommand: string | null;
+  teamWorkspace?: TeamWorkspaceSnapshot;
 }

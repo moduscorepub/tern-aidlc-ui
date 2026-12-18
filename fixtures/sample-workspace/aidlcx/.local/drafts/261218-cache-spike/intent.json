@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "uuid": "019b3000-0000-7000-8000-000000000002",
+  "id": "261218-cache-spike",
+  "slug": "cache-spike",
+  "title": "Bounded LRU Cache Spike",
+  "scope": "spike",
+  "repos": ["orders-api"],
+  "createdBy": "alice@example.com",
+  "createdAtIso": "2026-12-18T11:00:00Z",
+  "visibility": "local"
+}

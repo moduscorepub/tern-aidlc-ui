@@ -636,6 +636,340 @@ local function normalizeDirective(raw: any): any
 	}
 end
 
+local function readTeamWorkspace(rootPath: string, workspace: string)
+	local candidateRoots = { rootPath }
+	local altAidlc = joinPath(workspace, "aidlc")
+	if altAidlc ~= rootPath and isDirectory(altAidlc) then
+		table.insert(candidateRoots, altAidlc)
+	end
+
+	local staleDays = 14
+	local syncConfigFound = false
+	for _, base in ipairs(candidateRoots) do
+		local cfg = readJsonSafe(joinPath(base, "sync.config.json"))
+		if type(cfg) == "table" then
+			syncConfigFound = true
+			if tonumber(cfg.staleIntentDays) then
+				staleDays = tonumber(cfg.staleIntentDays) or 14
+			end
+			break
+		end
+	end
+
+	local buckets = {
+		needs_decision = {},
+		ready_for_handoff = {},
+		in_flight = {},
+		completed_archive = {},
+	}
+	local localDraftIds = {}
+	local intents = {}
+	local seen = {}
+	local activeCount = 0
+
+	local function scanPortableRoot(dirAbs: string, source: string)
+		if not isDirectory(dirAbs) then return end
+		for _, entry in ipairs(listDirSafe(dirAbs)) do
+			local intentDir = joinPath(dirAbs, entry)
+			if isDirectory(intentDir) then
+				local meta = readJsonSafe(joinPath(intentDir, "intent.json"))
+				if type(meta) == "table" and type(meta.id) == "string" and type(meta.uuid) == "string" and not seen[meta.id] then
+					seen[meta.id] = true
+					local evList = {}
+					local evRoot = joinPath(intentDir, "events")
+					if isDirectory(evRoot) then
+						for _, fname in ipairs(listDirSafe(evRoot)) do
+							if string.sub(fname, -6) == ".jsonl" then
+								local raw = readSafe(joinPath(evRoot, fname), MAX_SMALL) or ""
+								for line in string.gmatch(raw, "[^\r\n]+") do
+									local okDec, ev = pcall(tern.json.decode, line)
+									if okDec and type(ev) == "table" and type(ev.type) == "string" then
+										table.insert(evList, ev)
+									end
+								end
+							end
+						end
+					end
+					table.sort(evList, function(a, b)
+						local ta, tb = tostring(a.occurredAtIso or ""), tostring(b.occurredAtIso or "")
+						if ta ~= tb then return ta < tb end
+						local ea, eb = tonumber(a.epoch) or 0, tonumber(b.epoch) or 0
+						if ea ~= eb then return ea < eb end
+						return (tonumber(a.seq) or 0) < (tonumber(b.seq) or 0)
+					end)
+
+					local phase = "inception"
+					local stage = "requirements"
+					local lifecycleStatus = source == "archived" and "completed" or "active"
+					local ownershipMode = "intent_driver"
+					local owner: string? = type(meta.createdBy) == "string" and meta.createdBy or nil
+					local handoffTarget: string? = nil
+					local epoch = 0
+					local lastEvIso = tostring(meta.createdAtIso or "")
+					local openQMap = {}
+					local gateMap = {}
+					local unitMap = {}
+					local conflictMap = {}
+
+					for _, ev in ipairs(evList) do
+						lastEvIso = tostring(ev.occurredAtIso or lastEvIso)
+						local p = type(ev.payload) == "table" and ev.payload or {}
+						local t = ev.type
+						local evEp = tonumber(ev.epoch) or 0
+						if t == "INTENT_CREATED" then
+							phase = tostring(p.phase or "inception")
+							stage = tostring(p.stage or "requirements")
+							if ev.actor and type(ev.actor.email) == "string" then owner = ev.actor.email end
+							epoch = math.max(epoch, evEp > 0 and evEp or 1)
+						elseif t == "LEASE_CLAIMED" and evEp >= epoch then
+							epoch = evEp
+							owner = ev.actor and ev.actor.email or owner
+							handoffTarget = nil
+							if lifecycleStatus == "handed_off" then lifecycleStatus = "active" end
+						elseif t == "LEASE_RELEASED" and evEp >= epoch then
+							epoch = evEp
+							owner = nil
+						elseif t == "HANDOFF_CREATED" then
+							local uid = type(ev.unitId) == "string" and ev.unitId or nil
+							if uid and unitMap[uid] and evEp >= (unitMap[uid].epoch or 0) then
+								unitMap[uid].epoch = evEp
+								unitMap[uid].owner = nil
+								unitMap[uid].status = "handed_off"
+								unitMap[uid].handoffTarget = type(p.target) == "string" and p.target or nil
+							elseif not uid and evEp >= epoch then
+								epoch = evEp
+								owner = nil
+								handoffTarget = type(p.target) == "string" and p.target or nil
+								lifecycleStatus = "handed_off"
+							end
+						elseif t == "STAGE_ADVANCED" and evEp >= epoch then
+							stage = tostring(p.toStage or stage)
+							if p.phase then phase = tostring(p.phase) end
+						elseif t == "PHASE_CHANGED" and p.toPhase then
+							phase = tostring(p.toPhase)
+							if p.stage then stage = tostring(p.stage) end
+							if phase == "construction" then
+								ownershipMode = "per_unit"
+								owner = nil
+								handoffTarget = nil
+								if lifecycleStatus == "handed_off" then lifecycleStatus = "active" end
+							end
+						elseif t == "QUESTION_OPENED" then
+							local qid = tostring(p.questionId or "Q")
+							openQMap[qid] = false
+						elseif t == "QUESTION_ANSWERED" then
+							local qid = tostring(p.questionId or "")
+							if qid ~= "" then openQMap[qid] = true end
+						elseif t == "GATE_OPENED" then
+							local gid = tostring(p.gateId or stage)
+							gateMap[gid] = {
+								gateId = gid,
+								kind = p.kind == "formal_second_reviewer" and "formal_second_reviewer" or "lightweight",
+								status = "open",
+								artifactDigestShort = string.sub(tostring(p.artifactTreeSha or ""), 1, 12),
+								approvedBy = nil,
+								prApprovalRef = nil,
+							}
+						elseif t == "GATE_APPROVED" then
+							local gid = tostring(p.gateId or stage)
+							local g = gateMap[gid] or { gateId = gid, kind = "lightweight" }
+							g.status = "approved"
+							g.artifactDigestShort = string.sub(tostring(p.artifactTreeSha or g.artifactDigestShort or ""), 1, 12)
+							g.approvedBy = ev.actor and ev.actor.email or nil
+							g.prApprovalRef = type(p.prApprovalRef) == "string" and p.prApprovalRef or nil
+							gateMap[gid] = g
+						elseif t == "GATE_REJECTED" then
+							local gid = tostring(p.gateId or stage)
+							local g = gateMap[gid] or { gateId = gid, kind = "lightweight" }
+							g.status = "rejected"
+							g.approvedBy = nil
+							gateMap[gid] = g
+						elseif t == "UNIT_DEFINED" then
+							local uid = tostring(ev.unitId or p.unitId or "")
+							if uid ~= "" then
+								unitMap[uid] = {
+									unitId = uid,
+									title = tostring(p.title or uid),
+									status = "unclaimed",
+									owner = nil,
+									handoffTarget = nil,
+									epoch = 0,
+									stage = tostring(p.stage or "design"),
+									repos = type(p.repos) == "table" and p.repos or {},
+									dirtyLocalChanges = false,
+									dirtyFileCount = 0,
+									branch = nil,
+									wipRef = nil,
+								}
+							end
+						elseif t == "UNIT_CLAIMED" then
+							local uid = tostring(ev.unitId or p.unitId or "")
+							if unitMap[uid] and evEp >= (unitMap[uid].epoch or 0) then
+								unitMap[uid].epoch = evEp
+								unitMap[uid].owner = ev.actor and ev.actor.email or nil
+								unitMap[uid].handoffTarget = nil
+								unitMap[uid].status = "claimed"
+							end
+						elseif t == "UNIT_RELEASED" then
+							local uid = tostring(ev.unitId or p.unitId or "")
+							if unitMap[uid] and evEp >= (unitMap[uid].epoch or 0) then
+								unitMap[uid].epoch = evEp
+								unitMap[uid].owner = nil
+								unitMap[uid].status = "unclaimed"
+							end
+						elseif t == "UNIT_STAGE_ADVANCED" then
+							local uid = tostring(ev.unitId or p.unitId or "")
+							if unitMap[uid] and evEp >= (unitMap[uid].epoch or 0) then
+								unitMap[uid].stage = tostring(p.toStage or unitMap[uid].stage)
+							end
+						elseif t == "UNIT_COMPLETED" then
+							local uid = tostring(ev.unitId or p.unitId or "")
+							if unitMap[uid] then
+								unitMap[uid].status = "completed"
+								unitMap[uid].stage = "verified"
+							end
+						elseif t == "CONFLICT_DETECTED" then
+							local cb = tostring(p.conflictBranch or "")
+							if cb ~= "" then conflictMap[cb] = true end
+						elseif t == "CONFLICT_RESOLVED" then
+							local cb = tostring(p.conflictBranch or "")
+							if cb ~= "" then conflictMap[cb] = nil end
+						elseif t == "INTENT_ARCHIVED" then
+							lifecycleStatus = "archived"
+						elseif t == "INTENT_COMPLETED" then
+							lifecycleStatus = "completed"
+							phase = "operation"
+							stage = "completed"
+						end
+					end
+
+					-- Read per-unit code-binding.json for real dirtyLocalChanges / wipRef / branch
+					local dirtyWarning = false
+					local unitsRoot = joinPath(joinPath(intentDir, "construction"), "units")
+					if isDirectory(unitsRoot) then
+						for _, uName in ipairs(listDirSafe(unitsRoot)) do
+							local binding = readJsonSafe(joinPath(joinPath(unitsRoot, uName), "code-binding.json"))
+							if type(binding) == "table" and type(binding.repos) == "table" then
+								local uDirty = false
+								local uCount = 0
+								local firstBranch: string? = nil
+								local firstWip: string? = nil
+								for _, rb in ipairs(binding.repos) do
+									if type(rb) == "table" then
+										if rb.dirtyLocalChanges == true then
+											uDirty = true
+											dirtyWarning = true
+										end
+										uCount += tonumber(rb.dirtyFileCount) or 0
+										if not firstBranch and type(rb.branch) == "string" then firstBranch = rb.branch end
+										if not firstWip and type(rb.wipRef) == "string" then firstWip = rb.wipRef end
+									end
+								end
+								local uEntry = unitMap[binding.unitId or uName]
+								if uEntry then
+									uEntry.dirtyLocalChanges = uDirty
+									uEntry.dirtyFileCount = uCount
+									uEntry.branch = firstBranch
+									uEntry.wipRef = firstWip
+								end
+							end
+						end
+					end
+
+					local openQCount = 0
+					for _, resolved in pairs(openQMap) do
+						if not resolved then openQCount += 1 end
+					end
+					local gatesList = {}
+					local hasOpenGate = false
+					for _, g in pairs(gateMap) do
+						table.insert(gatesList, g)
+						if g.status == "open" or g.status == "stale" then hasOpenGate = true end
+					end
+					table.sort(gatesList, function(a, b) return a.gateId < b.gateId end)
+
+					local unitsList = {}
+					local hasOpenUnit = false
+					for _, u in pairs(unitMap) do
+						table.insert(unitsList, u)
+						if u.status == "unclaimed" or u.status == "handed_off" then hasOpenUnit = true end
+					end
+					table.sort(unitsList, function(a, b) return a.unitId < b.unitId end)
+
+					local conflictBranches = {}
+					for cb in pairs(conflictMap) do
+						table.insert(conflictBranches, cb)
+					end
+					table.sort(conflictBranches)
+
+					local bucket = "in_flight"
+					if lifecycleStatus == "completed" or lifecycleStatus == "archived" or source == "archived" then
+						bucket = "completed_archive"
+					elseif #conflictBranches > 0 or hasOpenGate or openQCount > 0 then
+						bucket = "needs_decision"
+					elseif lifecycleStatus == "handed_off" or (ownershipMode == "intent_driver" and owner == nil) or hasOpenUnit then
+						bucket = "ready_for_handoff"
+					end
+
+					local visibility = source == "local" and "local" or "team"
+					if visibility == "local" then
+						table.insert(localDraftIds, meta.id)
+					else
+						table.insert(buckets[bucket], meta.id)
+						if bucket ~= "completed_archive" then activeCount += 1 end
+					end
+
+					local briefAbs = joinPath(intentDir, "HANDOFF.md")
+					table.insert(intents, {
+						uuid = meta.uuid,
+						id = meta.id,
+						title = tostring(meta.title or meta.id),
+						scope = tostring(meta.scope or "feature"),
+						visibility = visibility,
+						phase = phase,
+						stage = stage,
+						lifecycleStatus = lifecycleStatus,
+						queueBucket = bucket,
+						ownershipMode = ownershipMode,
+						owner = owner,
+						handoffTarget = handoffTarget,
+						epoch = epoch,
+						repos = type(meta.repos) == "table" and meta.repos or {},
+						openQuestionCount = openQCount,
+						unresolvedConflictCount = #conflictBranches,
+						conflictBranches = conflictBranches,
+						dirtyCodeWarning = dirtyWarning,
+						stale = false,
+						lastEventAtIso = lastEvIso,
+						branch = type(meta.branch) == "string" and meta.branch or nil,
+						draftPr = type(meta.draftPr) == "table" and meta.draftPr or nil,
+						handoffBriefPath = tern.fs.exists(briefAbs) and briefAbs or nil,
+						forkedFromId = (type(meta.forkedFrom) == "table" and type(meta.forkedFrom.parentId) == "string") and meta.forkedFrom.parentId or nil,
+						gates = gatesList,
+						units = unitsList,
+					})
+				end
+			end
+		end
+	end
+
+	for _, base in ipairs(candidateRoots) do
+		scanPortableRoot(joinPath(base, "active"), "active")
+		scanPortableRoot(joinPath(joinPath(base, ".local"), "drafts"), "local")
+		scanPortableRoot(joinPath(base, "intents"), "archived")
+	end
+
+	return {
+		foundPortableIntents = #intents > 0,
+		syncConfigFound = syncConfigFound,
+		staleThresholdDays = staleDays,
+		activeIntentCount = activeCount,
+		buckets = buckets,
+		localDraftIds = localDraftIds,
+		intents = intents,
+	}
+end
+
 function M.signature(cwdHint: string?, selectedIntentOverride: string?): string
 	local cfg = Config.resolve(cwdHint)
 	if not tern.fs.exists(cfg.rootPath) then return "missing:" .. cfg.rootPath end
@@ -652,6 +986,24 @@ function M.signature(cwdHint: string?, selectedIntentOverride: string?): string
 		table.insert(parts, readSafe(joinPath(eng, "human-turn"), 128) or "")
 		table.insert(parts, readSafe(joinPath(eng, "engine-touch"), 128) or "")
 		table.insert(parts, readSafe(joinPath(eng, "stop-hook/block-count.json"), 4096) or "")
+	end
+	-- Track portable team-sync event shards & code bindings under active/ and .local/drafts/
+	local activeDir = joinPath(cfg.rootPath, "active")
+	if isDirectory(activeDir) then
+		for _, id in ipairs(listDirSafe(activeDir)) do
+			local idir = joinPath(activeDir, id)
+			if isDirectory(idir) then
+				table.insert(parts, readSafe(joinPath(idir, "intent.json"), 4096) or "")
+				local evDir = joinPath(idir, "events")
+				if isDirectory(evDir) then
+					for _, ef in ipairs(listDirSafe(evDir)) do
+						if string.sub(ef, -6) == ".jsonl" then
+							table.insert(parts, readSafe(joinPath(evDir, ef), MAX_SMALL) or "")
+						end
+					end
+				end
+			end
+		end
 	end
 	return tern.sha256(table.concat(parts, "\n---\n"))
 end
@@ -874,6 +1226,7 @@ function M.load(cwdHint: string?, selectedIntentOverride: string?)
 
 	snap.units = parseUnits(runPath)
 	snap.auditEvents = readAuditTail(runPath)
+	snap.teamWorkspace = readTeamWorkspace(cfg.rootPath, cfg.workspace)
 	return snap
 end
 

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "uuid": "019b3000-0000-7000-8000-000000000001",
+  "id": "261218-payments-retry",
+  "slug": "payments-retry",
+  "title": "Idempotent Payments Retry",
+  "summary": "Add bounded exponential backoff and idempotency keys across orders-api and orders-ui.",
+  "scope": "feature",
+  "repos": ["orders-api", "orders-ui"],
+  "createdBy": "alice@example.com",
+  "createdAtIso": "2026-12-18T09:00:00Z",
+  "visibility": "team",
+  "branch": "intent/261218-payments-retry",
+  "draftPr": {
+    "number": 214,
+    "url": "https://git.example.com/team/workspace/pull/214",
+    "state": "draft"
+  },
+  "forkedFrom": null
+}

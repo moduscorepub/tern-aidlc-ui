@@ -1,5 +1,6 @@
 /* Lean AI-DLC 1.0.55 Run Control theme — light-dark adaptive, scope & stage colors match 1.0.55 exactly. */
-.sf-main[data-surface="plugin.tern-aidlc-ui.run"] {
+.sf-main[data-surface="plugin.tern-aidlc-ui.run"],
+.sf-main[data-surface="plugin.tern-aidlc-ui.team"] {
   --ink: light-dark(#142033, #edf3ff);
   --secondary: light-dark(#56677f, #9cb0c9);
   --hair: light-dark(#d8e1ec, #29364a);
@@ -160,7 +161,10 @@
 
 .aidlc .phase-grid { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
 .aidlc .phase-col { flex: 1 1 210px; min-width: 195px; display: flex; flex-direction: column; gap: 8px; }
-.aidlc .flow-node { width: 100%; text-align: left; }
+.aidlc button.flow-node {
+  width: 100%; display: flex; flex-direction: column; align-items: stretch;
+  gap: 4px; padding: 10px 12px; text-align: left;
+}
 .aidlc .flow-node.tone-red { border-color: var(--red); }
 .aidlc .flow-node.tone-blue { border-color: var(--blue); }
 .aidlc .flow-node.tone-green { border-color: var(--green); }
@@ -169,3 +173,28 @@
 .aidlc .unit-grid { display: flex; flex-wrap: wrap; gap: 10px; }
 .aidlc .unit-card { flex: 1 1 240px; min-width: 220px; }
 .aidlc .audit-row { padding: 4px 0; border-bottom: 1px solid var(--hair); }
+
+.aidlc .team-bucket { display: flex; flex-direction: column; gap: 10px; }
+.aidlc .team-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 13px 15px;
+  border-radius: 12px; background: var(--surface); border: 1px solid var(--hair);
+}
+.aidlc .team-card.conflict { border-color: var(--red); box-shadow: inset 3px 0 0 var(--red); }
+.aidlc .team-card.dirty { box-shadow: inset 3px 0 0 var(--amber); }
+.aidlc .team-card.selected { border-color: var(--blue); }
+.aidlc .unit-chip {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 7px;
+  background: var(--surface-alt); border: 1px solid var(--hair); font: 520 11.5px/16px var(--mono);
+}
+.aidlc .unit-chip.unclaimed { border-style: dashed; border-color: var(--blue); color: var(--blue); }
+.aidlc .unit-chip.dirty-unit { border-color: var(--amber); color: var(--amber); }
+.aidlc .banner {
+  padding: 9px 12px; border-radius: 10px; display: flex; flex-wrap: wrap;
+  align-items: center; justify-content: space-between; gap: 8px;
+}
+.aidlc .banner.amber {
+  background: light-dark(#fff3dc, #3a2b14); border: 1px solid var(--amber); color: var(--amber);
+}
+.aidlc .banner.red {
+  background: light-dark(#fdecef, #3d1822); border: 1px solid var(--red); color: var(--red);
+}

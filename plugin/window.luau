@@ -25,8 +25,8 @@ local function summary()
 	return type(s) == "table" and s or nil
 end
 
-local function findRunPane(cx): number?
-	local kind = "tern-aidlc-ui.run"
+local function findBlockPane(cx, blockName: string): number?
+	local kind = "tern-aidlc-ui." .. blockName
 	local focused = cx.session:focused()
 	local tab = focused and cx.session:tab_of(focused) or nil
 	for _, p in ipairs(cx.session:panes()) do
@@ -36,6 +36,10 @@ local function findRunPane(cx): number?
 		if p.block == kind then return p.pane end
 	end
 	return nil
+end
+
+local function findRunPane(cx): number?
+	return findBlockPane(cx, "run")
 end
 
 local function openRunBlock(cx, intentId: string?)
@@ -52,9 +56,19 @@ local function openRunBlock(cx, intentId: string?)
 	return cx:new_block("tern-aidlc-ui.run", intentId and { intentId } or {}, "beside", { ratio = 0.48 })
 end
 
+local function openTeamBlock(cx)
+	local existing = findBlockPane(cx, "team")
+	if existing then
+		cx.session:event(existing, { ev = "action", act = "win_refresh" })
+		cx.layout:focus(existing)
+		return existing
+	end
+	return cx:new_block("tern-aidlc-ui.team", {}, "beside", { ratio = 0.48 })
+end
+
 local function notifyRefresh(cx)
 	for _, p in ipairs(cx.session:panes()) do
-		if p.block == "tern-aidlc-ui.run" then
+		if p.block == "tern-aidlc-ui.run" or p.block == "tern-aidlc-ui.team" then
 			pcall(function() cx.session:event(p.pane, { ev = "action", act = "win_refresh" }) end)
 		end
 	end
@@ -306,7 +320,7 @@ local function drawWhiteboard(cx)
 	end
 
 	add({
-		type = "text", x = 36, y = 20, font_size = 20, bold = true, color = "#14243b",
+		type = "text", x = 36, y = 20, font_size = 20, bold = true, color = "#5b82b8",
 		text = "AI-DLC Run Map · " .. tostring(s.activeIntentId or "workspace") .. (s.scope ~= "" and (" (" .. s.scope .. ")") or ""),
 	})
 
@@ -349,7 +363,7 @@ local function drawWhiteboard(cx)
 	-- Optional Section 2: Real Unit Dependency DAG (only when `unit-of-work*.md` exist)
 	if s.units and #s.units > 0 then
 		local uTop = maxH + 30
-		add({ type = "text", x = 36, y = uTop, font_size = 18, bold = true, color = "#14243b", text = "Units & Dependencies" })
+		add({ type = "text", x = 36, y = uTop, font_size = 18, bold = true, color = "#5b82b8", text = "Units & Dependencies" })
 		for i, unit in ipairs(s.units) do
 			local ux = 36 + ((i - 1) % 4) * 268
 			local uy = uTop + 36 + math.floor((i - 1) / 4) * 108
@@ -381,6 +395,7 @@ local function command(id: string, title: string, run)
 	tern.command({ id = id, title = "AI-DLC: " .. title, group = "AI-DLC", run = run })
 end
 command("open-run", "Open Run Control", function(cx) openRunBlock(cx) end)
+command("open-team", "Open Team Workspace", function(cx) openTeamBlock(cx) end)
 command("start-run", "Start New Run (Pick Scope)", startRunPicker)
 command("commands", "Stand-Alone & Utility Commands", commandsPicker)
 command("bind-pane", "Bind Target Agent Pane", bindPanePicker)
@@ -393,6 +408,8 @@ tern.route.link(function(link, cx)
 	local rest = string.sub(link.url, #scheme + 1)
 	if rest == "open" then
 		openRunBlock(cx)
+	elseif rest == "open-team" then
+		openTeamBlock(cx)
 	elseif rest == "send" then
 		local p = tern.kv.get("aidlc_pending_send")
 		if type(p) == "table" and type(p.text) == "string" and p.text ~= "" then
@@ -433,6 +450,28 @@ tern.route.link(function(link, cx)
 			end)
 		end
 	else
+		local handoffId = string.match(rest, "^prompt%-handoff/([%w%._%-]+)$")
+		if handoffId then
+			local s = summary()
+			local cli = (s and s.cliBin) or "aidlcx"
+			cx:prompt({ placeholder = "Optional handoff note or target email...", action = "Send Handoff" }):next(function(val, _, pcx)
+				if not pcx or val == nil then return end
+				local noteArg = val ~= "" and (" --note " .. tern.json.encode(val)) or ""
+				dispatchToPane(pcx, cli .. " team handoff " .. handoffId .. noteArg, "Handoff " .. handoffId, s and s.workspace or nil)
+			end)
+			return { handled = true }
+		end
+		local forkId = string.match(rest, "^prompt%-fork/([%w%._%-]+)$")
+		if forkId then
+			local s = summary()
+			local cli = (s and s.cliBin) or "aidlcx"
+			cx:prompt({ placeholder = "New fork slug (e.g. alt-retry-design)...", action = "Send Fork" }):next(function(val, _, pcx)
+				if not pcx or not val or val == "" then return end
+				local slug = string.lower(string.gsub(val, "[^%w%-]+", "-"))
+				dispatchToPane(pcx, cli .. " team fork " .. forkId .. " " .. slug .. " --title " .. tern.json.encode(val), "Fork " .. forkId, s and s.workspace or nil)
+			end)
+			return { handled = true }
+		end
 		local scopeId = string.match(rest, "^start%-scope/([%w_-]+)$")
 		if scopeId then
 			startScopePrompt(cx, scopeId)
